@@ -1,0 +1,762 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SentinelOps &mdash; Security Console</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%233b82f6' stroke-width='2'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3Cpath d='M9 12l2 2 4-4'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="drawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+
+  <div class="app-layout" id="appLayout">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" id="sidebar" aria-label="Primary Navigation">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <path d="M9 12l2 2 4-4" />
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-name">SentinelOps</span>
+            <span class="brand-sub">SECURITY CONSOLE</span>
+          </div>
+        </div>
+        <button id="sidebarCollapseBtn" class="icon-btn collapse-btn" type="button" title="Collapse sidebar" aria-label="Collapse sidebar">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="15 18 9 12 15 6" />
+          </svg>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button class="nav-item active" data-page="liveViewPage" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M23 7l-7 5 7 5V7z" />
+              <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+            </svg>
+          </span>
+          <span class="nav-label">Live View</span>
+        </button>
+
+        <button class="nav-item" data-page="alertsPage" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+            </svg>
+          </span>
+          <span class="nav-label">Alerts</span>
+          <span id="navAlertsBadge" class="nav-badge badge-red hidden">0</span>
+        </button>
+
+        <button class="nav-item" data-page="peoplePage" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+              <circle cx="9" cy="7" r="4" />
+              <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+              <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+            </svg>
+          </span>
+          <span class="nav-label">People</span>
+          <span id="navPeopleBadge" class="nav-badge badge-neutral">0</span>
+        </button>
+
+        <button class="nav-item" data-page="settingsPage" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </span>
+          <span class="nav-label">Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="source-card">
+          <div class="source-card-title">RTSP Camera Source</div>
+          <div id="sidebarMaskedUrl" class="source-card-url mono" title="Camera stream URL (password masked)">
+            rtsp://****
+          </div>
+          <div class="telegram-status-line">
+            <span id="sidebarTelegramDot" class="dot dot-muted"></span>
+            <span id="sidebarTelegramStatus">Telegram: not configured</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Right Content Area -->
+    <div class="main-wrapper">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="mobileMenuBtn" class="icon-btn mobile-only" type="button" aria-label="Open menu">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="3" y1="12" x2="21" y2="12" />
+              <line x1="3" y1="6" x2="21" y2="6" />
+              <line x1="3" y1="18" x2="21" y2="18" />
+            </svg>
+          </button>
+
+          <div id="onlinePill" class="status-pill status-connecting">
+            <span class="status-dot" id="onlineDot"></span>
+            <span id="onlineText">Connecting...</span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <div id="liveClock" class="clock-chip mono">--:--:-- &bull; ---</div>
+
+          <button id="soundToggleBtn" class="top-btn" type="button" title="Toggle alert sound">
+            <svg id="soundIconOn" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+            </svg>
+            <svg id="soundIconOff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <line x1="23" y1="9" x2="17" y2="15" />
+              <line x1="17" y1="9" x2="23" y2="15" />
+            </svg>
+            <span id="soundBtnLabel">Sound Off</span>
+          </button>
+
+          <button id="topbarTelegramBtn" class="top-btn tg-on" type="button" title="Toggle Telegram Alerts ON/OFF">
+            <span class="tg-btn-dot" aria-hidden="true"></span>
+            <span id="topbarTelegramLabel">Telegram: ON</span>
+          </button>
+
+          <button id="themeToggleBtn" class="icon-btn" type="button" title="Switch theme" aria-label="Switch light/dark theme">
+            <svg id="themeIconSun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="5" />
+              <line x1="12" y1="1" x2="12" y2="3" />
+              <line x1="12" y1="21" x2="12" y2="23" />
+              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+              <line x1="1" y1="12" x2="3" y2="12" />
+              <line x1="21" y1="12" x2="23" y2="12" />
+              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+            </svg>
+            <svg id="themeIconMoon" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          </button>
+
+          <button id="fullscreenBtn" class="icon-btn" type="button" title="Fullscreen live feed" aria-label="Fullscreen live feed">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="15 3 21 3 21 9" />
+              <polyline points="9 21 3 21 3 15" />
+              <line x1="21" y1="3" x2="14" y2="10" />
+              <line x1="3" y1="21" x2="10" y2="14" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div id="telegramPausedBanner" class="tg-paused-banner hidden" role="status">
+        <div class="tg-paused-banner-left">
+          <span class="tg-paused-dot" aria-hidden="true"></span>
+          <span>Telegram alerts are paused. Your phone will NOT get messages.</span>
+        </div>
+        <button id="resumeTelegramBannerBtn" class="btn btn-amber-solid" type="button">Turn ON</button>
+      </div>
+
+      <!-- Pages Container -->
+      <main class="content-area">
+        <!-- PAGE 1: LIVE VIEW -->
+        <section id="liveViewPage" class="page active">
+          <div id="securityBanner" class="security-banner secure">
+            <div class="banner-left">
+              <span class="banner-icon" id="bannerIcon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                  <path d="M9 12l2 2 4-4" />
+                </svg>
+              </span>
+              <span class="banner-title" id="bannerTitle">SECURE</span>
+            </div>
+            <div class="banner-reason" id="bannerReason">All clear &mdash; active person &amp; face monitoring</div>
+          </div>
+
+          <div class="video-card" id="videoCard">
+            <div class="video-stage" id="videoStage">
+              <img id="liveStream" src="/video_feed" alt="Live RTSP Camera Stream" />
+
+              <div class="video-corner corner-tl">
+                <span class="live-badge" id="videoLiveBadge">
+                  <span class="live-dot"></span>
+                  <span id="videoLiveLabel">LIVE</span>
+                </span>
+              </div>
+
+              <div class="video-corner corner-tr">
+                <span class="fps-chip mono" id="videoFpsChip">-- FPS</span>
+                <button id="videoFitToggleBtn" class="overlay-chip-btn mono" type="button" title="Switch video Fit / Fill mode">Fill</button>
+              </div>
+
+              <div class="video-corner corner-bl">
+                <span class="time-chip mono" id="videoTimestampChip">--:--:--</span>
+              </div>
+
+              <div class="video-corner corner-br">
+                <button id="quickRegisterBtn" class="overlay-action-btn" type="button">
+                  + Register Face
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="kpi-grid">
+            <div class="kpi-card kpi-green">
+              <div class="kpi-head">
+                <span class="kpi-label">Authorized</span>
+                <span class="kpi-badge badge-green-soft">Verified</span>
+              </div>
+              <div class="kpi-value mono" id="kpiAuthorized">0</div>
+              <div class="kpi-sub" id="kpiAuthorizedSub">No verified person in frame</div>
+            </div>
+
+            <div class="kpi-card kpi-red">
+              <div class="kpi-head">
+                <span class="kpi-label">Unauthorized</span>
+                <span class="kpi-badge badge-red-soft">Alerts</span>
+              </div>
+              <div class="kpi-value mono" id="kpiUnauthorized">0</div>
+              <div class="kpi-sub" id="kpiUnauthorizedSub">Perimeter secure</div>
+            </div>
+
+            <div class="kpi-card kpi-blue">
+              <div class="kpi-head">
+                <span class="kpi-label">Detection FPS</span>
+                <span class="kpi-badge badge-blue-soft">RF-DETR</span>
+              </div>
+              <div class="kpi-value mono" id="kpiAiFps">0.0 FPS</div>
+              <div class="kpi-sub mono" id="kpiAiLatency">-- ms latency</div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-head">
+                <span class="kpi-label">Camera</span>
+                <span class="kpi-badge badge-neutral" id="kpiCamStatus">Connecting</span>
+              </div>
+              <div class="kpi-value mono" id="kpiCamFps">0.0 FPS</div>
+              <div class="kpi-sub mono" id="kpiCamRes">Waiting for stream</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 2: ALERTS -->
+        <section id="alertsPage" class="page">
+          <div class="page-header">
+            <div>
+              <h2>Security Alerts</h2>
+              <p class="page-sub">Timeline of confirmed unauthorized person captures</p>
+            </div>
+            <div class="page-actions">
+              <button id="exportCsvBtn" class="btn btn-secondary" type="button">Export CSV</button>
+              <button id="clearEventsBtn" class="btn btn-danger-outline" type="button">Clear all</button>
+            </div>
+          </div>
+
+          <div class="card timeline-card">
+            <div id="alertsTimeline" class="timeline-list">
+              <div class="empty-state">No alert events recorded yet.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 3: PEOPLE -->
+        <section id="peoplePage" class="page">
+          <div class="page-header">
+            <div>
+              <h2>Registered People</h2>
+              <p class="page-sub">Authorized individuals recognized automatically on the live camera feed</p>
+            </div>
+            <div class="page-actions">
+              <input id="searchPeopleInput" class="input" type="search" placeholder="Search registered people..." />
+              <button id="openRegisterModalBtn" class="btn btn-primary" type="button">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="12" y1="5" x2="12" y2="19" />
+                  <line x1="5" y1="12" x2="19" y2="12" />
+                </svg>
+                Register person
+              </button>
+            </div>
+          </div>
+
+          <div id="peopleGrid" class="people-grid">
+            <div class="empty-state">No registered people yet. Click "Register person" to add someone.</div>
+          </div>
+        </section>
+
+        <!-- PAGE 4: SETTINGS -->
+        <section id="settingsPage" class="page">
+          <div class="page-header">
+            <div>
+              <h2>Console Settings</h2>
+              <p class="page-sub">Manage camera source, recognition thresholds, and alert preferences</p>
+            </div>
+          </div>
+
+          <div class="settings-grid">
+            <!-- Camera Source Card -->
+            <div class="card settings-card">
+              <div class="settings-card-head">
+                <h3>Camera Source</h3>
+                <span class="settings-tag tag-live">Live Wired</span>
+              </div>
+              <p class="settings-desc">Configure the RTSP stream URL, webcam index, or local video path.</p>
+
+              <div class="field-group">
+                <label for="rtspUrlInput">Stream URL / Source</label>
+                <input
+                  id="rtspUrlInput"
+                  class="input mono"
+                  type="text"
+                  spellcheck="false"
+                  placeholder="rtsp://user:pass@ip:554/..."
+                />
+              </div>
+
+              <div class="field-row-split">
+                <div class="field-group">
+                  <label for="sourcePreset">Quick Preset</label>
+                  <select id="sourcePreset" class="input">
+                    <option value="rtsp">Default RTSP Camera</option>
+                    <option value="webcam">Local Webcam (0)</option>
+                  </select>
+                </div>
+                <div class="settings-btn-row">
+                  <button id="connectSourceBtn" class="btn btn-primary" type="button">Connect</button>
+                  <button id="reconnectBtn" class="btn btn-secondary" type="button">Reconnect camera</button>
+                </div>
+              </div>
+              <div id="settingsStreamStatus" class="settings-stream-status mono">Waiting for camera stream...</div>
+            </div>
+
+            <!-- Recognition Thresholds Card -->
+            <div class="card settings-card">
+              <div class="settings-card-head">
+                <h3>Detection &amp; Face Matching</h3>
+                <span class="settings-tag tag-live">Live Wired</span>
+              </div>
+              <p class="settings-desc">Adjust person detection sensitivity and SFace cosine similarity strictness.</p>
+
+              <div class="slider-block">
+                <div class="slider-head">
+                  <label for="personConfSlider">Person Detection Confidence</label>
+                  <span class="mono badge-value" id="personConfVal">0.55</span>
+                </div>
+                <input id="personConfSlider" type="range" min="0.25" max="0.90" step="0.05" value="0.55" />
+              </div>
+
+              <div class="slider-block">
+                <div class="slider-head">
+                  <label for="faceMatchSlider">Face Match Threshold (Cosine)</label>
+                  <span class="mono badge-value" id="faceMatchVal">0.50</span>
+                </div>
+                <input id="faceMatchSlider" type="range" min="0.30" max="0.80" step="0.01" value="0.50" />
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-name">Debug Recognition</div>
+                  <div class="setting-hint">Log 1/sec face width, quality, match scores, and transition reasons</div>
+                </div>
+                <label class="switch">
+                  <input id="debugRecognitionToggle" type="checkbox" />
+                  <span class="slider-switch"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-name">Debug Overlay</div>
+                  <div class="setting-hint">Draw track ID, assigned face box &amp; link line, best/2nd score, and face px on video</div>
+                </div>
+                <label class="switch">
+                  <input id="debugOverlayToggle" type="checkbox" />
+                  <span class="slider-switch"></span>
+                </label>
+              </div>
+
+              <div class="field-group">
+                <label for="zonePolygonInput">Detection Zone Polygon (JSON, empty = whole frame)</label>
+                <div class="field-row-split">
+                  <input
+                    id="zonePolygonInput"
+                    class="input mono"
+                    type="text"
+                    placeholder="[[0.1,0.1],[0.9,0.1],[0.9,0.9],[0.1,0.9]]"
+                  />
+                  <div class="settings-btn-row">
+                    <button id="saveZoneBtn" class="btn btn-primary" type="button">Apply Zone</button>
+                    <button id="clearZoneBtn" class="btn btn-secondary" type="button">Whole Frame</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Sound & Cooldown Card -->
+            <div class="card settings-card">
+              <div class="settings-card-head">
+                <h3>Audio &amp; Alert Rules</h3>
+                <span class="settings-tag tag-live">Sound Wired</span>
+              </div>
+              <p class="settings-desc">Control browser alarm audio and unauthorized alert repeat intervals.</p>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-name">Alarm Sound</div>
+                  <div class="setting-hint">Play audible beep in console when unauthorized alert fires</div>
+                </div>
+                <label class="switch">
+                  <input id="settingsSoundToggle" type="checkbox" />
+                  <span class="slider-switch"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-name">Alert Entry Repeat (ALERT_REPEAT_SECONDS)</div>
+                  <div class="setting-hint">Seconds before recording another Alerts entry for the same intruder (default 60s)</div>
+                </div>
+                <input id="alertRepeatInput" class="input input-sm mono" type="number" min="5" max="3600" step="1" value="60" />
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-name">Telegram Cooldown (TELEGRAM_COOLDOWN)</div>
+                  <div class="setting-hint">Seconds between repeated alerts while intruder stays (default 30s, min 5s)</div>
+                </div>
+                <input id="telegramRepeatInput" class="input input-sm mono" type="number" min="5" max="300" step="1" value="30" />
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-name">Notify When Left (TELEGRAM_NOTIFY_LEFT)</div>
+                  <div class="setting-hint">Send one Telegram message when unauthorized person leaves frame</div>
+                </div>
+                <label class="switch">
+                  <input id="telegramNotifyLeftToggle" type="checkbox" />
+                  <span class="slider-switch"></span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Telegram Card -->
+            <div class="card settings-card">
+              <div class="settings-card-head">
+                <h3>Telegram Notifications</h3>
+                <span id="telegramStatusBadge" class="settings-tag tag-muted">not configured</span>
+              </div>
+              <p id="telegramStatusLine" class="settings-desc">Telegram: not configured (set TELEGRAM_BOT_TOKEN &amp; TELEGRAM_CHAT_ID in .env)</p>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-name">Telegram Alerts</div>
+                  <div class="setting-hint">Send photo alerts after 3s of unauthorized presence</div>
+                </div>
+                <label class="switch">
+                  <input id="telegramToggle" type="checkbox" checked />
+                  <span class="slider-switch"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-name">Test Connection</div>
+                  <div class="setting-hint">Verify bot delivery to configured chat ID</div>
+                </div>
+                <button id="sendTestTelegramBtn" class="btn btn-secondary" type="button">
+                  Send test Telegram
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Register Authorized Person Modal -->
+  <div id="registerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="registerModalTitle">
+    <div class="modal-card modal-reg">
+      <div class="modal-header">
+        <div>
+          <h3 id="registerModalTitle">Register Authorized Person</h3>
+          <p id="registerModalSub" class="modal-sub">Capture 30 live face samples or upload 3-10 photos</p>
+        </div>
+        <button id="closeRegisterModalBtn" class="icon-btn" type="button" aria-label="Close modal">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="field-group">
+          <label for="personNameInput">Person Name</label>
+          <input id="personNameInput" class="input" type="text" maxlength="80" placeholder="Enter person name (e.g. Alex)" />
+        </div>
+
+        <div class="reg-tabs" id="regModalTabs">
+          <button class="reg-tab-btn active" data-reg-tab="liveCamTab" type="button">Live Camera (30 samples)</button>
+          <button class="reg-tab-btn" data-reg-tab="uploadPhotosTab" type="button">Upload Photos (3-10)</button>
+        </div>
+
+        <!-- Tab 1: Live Camera (30 samples) -->
+        <div id="liveCamTab" class="reg-tab-panel active">
+          <div class="modal-preview-box" id="modalPreviewBox">
+            <img id="modalLivePreview" src="" alt="Live close-up camera preview" />
+            <span id="modalFaceSizeChip" class="face-size-chip mono">Face: -- px</span>
+            <button id="editRegZoneCornerBtn" class="preview-zone-corner-btn hidden" type="button" title="Select or edit registration zone">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6 2v14a2 2 0 0 0 2 2h14" />
+                <path d="M18 22V8a2 2 0 0 0-2-2H2" />
+              </svg>
+              <span>Set registration zone</span>
+            </button>
+            <div id="modalNoZoneOverlay" class="modal-zone-overlay hidden">
+              <div class="modal-zone-overlay-title">Set registration zone first</div>
+              <p class="modal-zone-overlay-sub">Select one seat area on the live camera, or check &ldquo;Use full camera view&rdquo; below.</p>
+              <button id="openRegZoneEditorBtn" class="btn btn-primary" type="button">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 2v14a2 2 0 0 0 2 2h14" />
+                  <path d="M18 22V8a2 2 0 0 0-2-2H2" />
+                </svg>
+                <span>Set registration zone</span>
+              </button>
+            </div>
+            <div id="modalOfflinePlaceholder" class="modal-offline-overlay hidden">
+              <div class="offline-head">
+                <span class="offline-dot"></span>
+                <span>CAMERA OFFLINE &mdash; AUTO-RECONNECTING</span>
+              </div>
+              <div id="modalOfflineReason" class="offline-reason">Waiting for camera stream...</div>
+              <button id="modalReconnectBtn" class="btn btn-primary btn-compact" type="button">
+                Reconnect camera
+              </button>
+            </div>
+          </div>
+
+          <div class="reg-zone-bar">
+            <div class="reg-zone-bar-row">
+              <div class="reg-zone-bar-left">
+                <label class="reg-show-zone-toggle" title="Allow registering without a fixed zone using the whole camera frame (available even offline)">
+                  <input id="regFullCamToggle" type="checkbox" />
+                  <span>Use full camera view</span>
+                </label>
+                <span id="regZoneBadge" class="reg-zone-badge badge-missing">No zone set</span>
+              </div>
+              <label class="reg-show-zone-toggle" title="Draw dashed registration zone on Live View while this modal is open">
+                <input id="showRegZoneToggle" type="checkbox" checked />
+                <span>Show zone</span>
+              </label>
+            </div>
+            <div class="reg-zone-bar-actions">
+              <button id="modalResetZoneBtn" class="btn btn-secondary btn-compact" type="button">
+                Reset registration zone
+              </button>
+              <button id="modalBarReconnectBtn" class="btn btn-secondary btn-compact" type="button">
+                Reconnect camera
+              </button>
+            </div>
+          </div>
+
+          <div class="preview-controls-row">
+            <div class="zoom-control">
+              <label for="regZoomSlider">Zoom</label>
+              <input id="regZoomSlider" class="range-slider" type="range" min="1" max="4" step="0.1" value="1.0" />
+              <span id="regZoomVal" class="mono zoom-val">1.0x</span>
+            </div>
+            <div class="segmented reg-follow-segmented" role="group" aria-label="Preview framing mode">
+              <button class="reg-follow-btn active" data-follow="0" type="button">Center</button>
+              <button class="reg-follow-btn" data-follow="1" type="button">Auto-follow</button>
+            </div>
+          </div>
+
+          <div class="ring-row">
+            <div class="progress-ring-wrap">
+              <svg class="progress-ring" width="74" height="74" viewBox="0 0 74 74">
+                <circle class="ring-bg" cx="37" cy="37" r="30" />
+                <circle id="ringProgressCircle" class="ring-fg" cx="37" cy="37" r="30" />
+              </svg>
+              <span id="autoProgressCount" class="mono ring-text">0/30</span>
+            </div>
+            <div class="ring-info">
+              <div id="autoPoseInstruction" class="pose-instruction">Look straight, slightly left, slightly right, up, and down (30 samples)</div>
+              <div id="autoStatusMessage" class="auto-status-msg">Set registration zone first</div>
+            </div>
+          </div>
+
+          <div id="autoThumbGrid" class="auto-thumb-grid hidden"></div>
+        </div>
+
+        <!-- Tab 2: Upload Photos (3-10) -->
+        <div id="uploadPhotosTab" class="reg-tab-panel">
+          <label class="upload-dropzone" for="multiPhotoUploadInput">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+            <span>Click to select 3 to 10 clear face photos</span>
+            <small>Each photo must have 1 sharp face (&ge; 80 px, score &ge; 0.9)</small>
+          </label>
+          <input id="multiPhotoUploadInput" type="file" accept="image/*" multiple hidden />
+
+          <div id="uploadSelectedArea" class="capture-preview hidden">
+            <div class="preview-head">
+              <span id="uploadSelectedCount">0 photos selected</span>
+              <button id="clearUploadFilesBtn" class="btn-link" type="button">Clear</button>
+            </div>
+            <div id="uploadThumbsGrid" class="auto-thumb-grid"></div>
+          </div>
+
+          <div id="registerProgress" class="progress-wrap hidden">
+            <div class="progress-bar"><div class="progress-fill"></div></div>
+            <span id="registerProgressText" class="progress-text">Checking photo quality...</span>
+          </div>
+          <div id="uploadFeedbackText" class="auto-status-msg hidden"></div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="cancelRegisterModalBtn" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="captureLiveBtn" class="btn btn-primary" type="button" disabled>Start Capture</button>
+        <button id="uploadRegisterBtn" class="btn btn-primary hidden" type="button" disabled>Register Photos</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Registration Zone Selector Modal -->
+  <div id="regZoneModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="regZoneModalTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3 id="regZoneModalTitle">Set Registration Zone</h3>
+          <p class="modal-sub">Drag on the camera snapshot to select the registration seat. Drag inside to move or use handles to resize.</p>
+        </div>
+        <button id="closeRegZoneModalBtn" class="icon-btn" type="button" aria-label="Close zone editor">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="zone-editor-stage-wrap">
+          <div class="zone-editor-stage" id="zoneEditorStage">
+            <img id="zoneSnapshotImg" src="" alt="Full camera frame snapshot" draggable="false" />
+            <div id="zoneSelectionBox" class="zone-rect hidden">
+              <span class="zone-rect-tag">REGISTRATION ZONE</span>
+              <div class="zone-handle handle-nw" data-handle="nw" title="Resize top-left"></div>
+              <div class="zone-handle handle-n" data-handle="n" title="Resize top"></div>
+              <div class="zone-handle handle-ne" data-handle="ne" title="Resize top-right"></div>
+              <div class="zone-handle handle-e" data-handle="e" title="Resize right"></div>
+              <div class="zone-handle handle-se" data-handle="se" title="Resize bottom-right"></div>
+              <div class="zone-handle handle-s" data-handle="s" title="Resize bottom"></div>
+              <div class="zone-handle handle-sw" data-handle="sw" title="Resize bottom-left"></div>
+              <div class="zone-handle handle-w" data-handle="w" title="Resize left"></div>
+            </div>
+          </div>
+        </div>
+        <div class="zone-editor-meta">
+          <span id="zoneCoordsText" class="mono zone-coords-text">No zone selected &mdash; drag a rectangle on the image</span>
+          <span class="zone-hint-text">Mouse or touch drag supported</span>
+        </div>
+      </div>
+      <div class="modal-footer zone-modal-footer">
+        <button id="resetRegZoneBtn" class="btn btn-secondary" type="button">Reset</button>
+        <div class="zone-footer-right">
+          <button id="cancelRegZoneBtn" class="btn btn-secondary" type="button">Cancel</button>
+          <button id="saveRegZoneBtn" class="btn btn-primary" type="button" disabled>Save zone</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Person Photos Gallery Modal -->
+  <div id="galleryModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="galleryModalTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3 id="galleryModalTitle">Person Photos</h3>
+          <p id="galleryModalSub" class="modal-sub">0 photos</p>
+        </div>
+        <div class="gallery-header-actions">
+          <button id="galleryAddMoreBtn" class="btn btn-primary" type="button">Add more photos</button>
+          <button id="closeGalleryModalBtn" class="icon-btn" type="button" aria-label="Close gallery">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="modal-body gallery-body">
+        <div id="galleryGrid" class="gallery-grid">
+          <div class="empty-state">No saved photos found.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Delete Confirm Modal -->
+  <div id="confirmDeleteModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmDeleteTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3 id="confirmDeleteTitle">Remove Registered Person</h3>
+        <button id="closeDeleteModalBtn" class="icon-btn" type="button" aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p id="confirmDeleteText" class="confirm-text">Are you sure you want to remove this person?</p>
+      </div>
+      <div class="modal-footer">
+        <button id="cancelDeleteBtn" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="confirmDeleteBtn" class="btn btn-danger" type="button">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Snapshot Lightbox Modal -->
+  <div id="lightboxModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="lightboxTitle">
+    <div class="modal-card lightbox-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="lightboxTitle">Alert Snapshot</h3>
+          <p id="lightboxMeta" class="modal-sub"></p>
+        </div>
+        <button id="closeLightboxBtn" class="icon-btn" type="button" aria-label="Close lightbox">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="lightbox-body">
+        <img id="lightboxImg" src="" alt="Alert snapshot preview" />
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

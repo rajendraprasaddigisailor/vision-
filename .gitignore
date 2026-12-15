@@ -1,0 +1,10 @@
+.env
+registered_faces/
+data/faces/
+data/alerts/
+test_videos/
+__pycache__/
+*.pyc
+.DS_Store
+checkpoint_best_total.pth
+rfdetr-small (1).onnx
