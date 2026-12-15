@@ -25,6 +25,14 @@ DEFAULT_VOTE_WINDOW = 8
 MIN_RECOG_FACE_WIDTH = 60.0
 MIN_RECOG_DET_SCORE = 0.70
 MIN_RECOG_BLUR_VAR = 30.0
+DEFAULT_UNVERIFIED_TO_UNAUTH_SECONDS = 10.0
+APPEARANCE_MEMORY_TTL_SECONDS = 12.0 * 3600.0
+APPEARANCE_MAX_SIGNATURES = 20
+APPEARANCE_THRESHOLD = 0.58
+APPEARANCE_MARGIN = 0.08
+APPEARANCE_AMBIGUOUS_OTHER = 0.55
+APPEARANCE_OUTFIT_CHANGE_SIM = 0.45
+FACE_BLINK_GRACE_SECONDS = 4.0
 from scipy.optimize import linear_sum_assignment
 import onnxruntime as ort
 
@@ -92,14 +100,21 @@ def _nms_boxes(boxes: list[list[int]], scores: list[float], iou_threshold: float
 class PersonDetector:
     """RF-DETR ONNX person detector wrapper."""
 
-    def __init__(self, model_path: str | Path, num_threads: int = 16, max_infer_width: int = 960) -> None:
+    def __init__(self, model_path: str | Path, num_threads: int | None = None, max_infer_width: int = 960) -> None:
         self.model_path = str(model_path)
         self.max_infer_width = max_infer_width
         if not os.path.exists(self.model_path):
             raise FileNotFoundError(f"Person detection ONNX model not found: {self.model_path}")
 
+        if num_threads is None:
+            # Leave 2 logical CPUs free for RTSP decoding / MJPEG serving without stalling ORT workers
+            cpu_logical = os.cpu_count() or 8
+            optimal_threads = max(4, cpu_logical - 2)
+        else:
+            optimal_threads = max(1, int(num_threads))
+
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = max(0, int(num_threads))
+        opts.intra_op_num_threads = optimal_threads
         opts.inter_op_num_threads = 1
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
@@ -116,7 +131,7 @@ class PersonDetector:
             providers=preferred,
         )
         self.active_provider = self.session.get_providers()[0]
-        print(f"[Startup] PersonDetector ONNX provider: {self.active_provider}", flush=True)
+        print(f"[Startup] PersonDetector ONNX provider: {self.active_provider} (threads={optimal_threads})", flush=True)
         self.input_name = self.session.get_inputs()[0].name
         input_shape = self.session.get_inputs()[0].shape
         self.input_h = int(input_shape[2]) if len(input_shape) >= 4 else 512
@@ -322,6 +337,8 @@ class FaceEngine:
             "quality_ok": quality_ok,
             "reject_reason": reject_reason,
             "embedding": feat_vec,
+            "aligned_crop": aligned if quality_ok else None,
+            "rotation_angle": 0,
         }
 
     def detect_and_embed_crop(
@@ -357,20 +374,232 @@ class FaceEngine:
         )
         return results
 
+    @staticmethod
+    def _rotate_crop_affine(img: np.ndarray, angle_deg: float) -> tuple[np.ndarray, np.ndarray | None]:
+        """Rotate crop around its center on an expanded canvas and return (rotated_img, inv_2x3_matrix)."""
+        ang = float(angle_deg) % 360.0
+        if abs(ang) < 1e-3:
+            return img, None
+        h, w = img.shape[:2]
+        cx, cy = w * 0.5, h * 0.5
+        mat = cv2.getRotationMatrix2D((cx, cy), -ang, 1.0)
+        cos_a = abs(mat[0, 0])
+        sin_a = abs(mat[0, 1])
+        nw = max(16, int(math.ceil(w * cos_a + h * sin_a)))
+        nh = max(16, int(math.ceil(w * sin_a + h * cos_a)))
+        mat[0, 2] += (nw * 0.5) - cx
+        mat[1, 2] += (nh * 0.5) - cy
+        rotated = cv2.warpAffine(
+            img,
+            mat,
+            (nw, nh),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        inv_mat = cv2.invertAffineTransform(mat)
+        return rotated, inv_mat
+
+    @staticmethod
+    def _map_affine_box(
+        rx1: float,
+        ry1: float,
+        rx2: float,
+        ry2: float,
+        inv_mat: np.ndarray | None,
+        upscale: float,
+        offset_x: int,
+        offset_y: int,
+        fw: int,
+        fh: int,
+    ) -> list[int]:
+        pts = np.array(
+            [[rx1, ry1], [rx2, ry1], [rx2, ry2], [rx1, ry2]],
+            dtype=np.float64,
+        )
+        if inv_mat is not None:
+            ones = np.ones((4, 1), dtype=np.float64)
+            pts = (np.hstack([pts, ones]) @ inv_mat.T)
+        inv_up = 1.0 / max(1e-3, upscale)
+        xs = offset_x + pts[:, 0] * inv_up
+        ys = offset_y + pts[:, 1] * inv_up
+        x1 = max(0, min(fw - 1, int(round(float(np.min(xs))))))
+        y1 = max(0, min(fh - 1, int(round(float(np.min(ys))))))
+        x2 = max(x1 + 1, min(fw, int(round(float(np.max(xs))))))
+        y2 = max(y1 + 1, min(fh, int(round(float(np.max(ys))))))
+        return [x1, y1, x2, y2]
+
+    def detect_face_zoom_and_rotate(
+        self,
+        frame_bgr: np.ndarray,
+        person_bbox: list[int],
+        min_target_face_px: int = 160,
+        angles: tuple[int, ...] = (0, 90, 180, 270, 45, 315),
+    ) -> dict[str, Any] | None:
+        """Crop head/whole lying box at full res, zoom so face>=160px, test rotations, align & embed."""
+        if frame_bgr is None or frame_bgr.size == 0:
+            return None
+        fh, fw = frame_bgr.shape[:2]
+        px1, py1, px2, py2 = person_bbox
+        pw = max(1, px2 - px1)
+        ph = max(1, py2 - py1)
+        is_lying_or_wide = pw >= ph * 0.85
+
+        cx1 = max(0, int(round(px1 - pw * 0.08)))
+        cx2 = min(fw, int(round(px2 + pw * 0.08)))
+        if is_lying_or_wide:
+            cy1 = max(0, int(round(py1 - ph * 0.08)))
+            cy2 = min(fh, int(round(py2 + ph * 0.08)))
+        else:
+            # Standing person: crop top 35% (+ small margin to avoid clipping chin)
+            cy1 = max(0, int(round(py1 - ph * 0.06)))
+            cy2 = min(fh, int(round(py1 + max(48.0, ph * 0.38))))
+
+        cw = cx2 - cx1
+        ch = cy2 - cy1
+        if cw < 20 or ch < 20:
+            return None
+
+        crop = frame_bgr[cy1:cy2, cx1:cx2]
+        est_face_px = (min(cw, ch) * 0.45) if is_lying_or_wide else (cw * 0.36)
+        upscale = 1.0
+        if est_face_px < float(min_target_face_px):
+            upscale = min(3.5, float(min_target_face_px) / max(32.0, est_face_px))
+            max_side = max(cw, ch) * upscale
+            if max_side > 960.0:
+                upscale = max(1.0, 960.0 / float(max(cw, ch)))
+
+        if upscale > 1.08:
+            work_crop = cv2.resize(
+                crop,
+                (max(16, int(round(cw * upscale))), max(16, int(round(ch * upscale)))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+        else:
+            upscale = 1.0
+            work_crop = crop
+
+        best_item: dict[str, Any] | None = None
+        for ang in angles:
+            rot_img, inv_mat = self._rotate_crop_affine(work_crop, ang)
+            hits = self._detect_raw(rot_img, min_dim=200, max_dim=960)
+            if hits is None or len(hits) == 0:
+                continue
+            r_best = max(hits, key=lambda r: float(r[14]) * float(r[2]) * float(r[3]))
+            raw_fbw = float(r_best[2])
+            orig_face_w = raw_fbw / max(1e-3, upscale)
+            det_score = float(r_best[14])
+
+            # Zoom face locally up to min_target_face_px (160px) before SFace alignCrop when still small
+            align_img = rot_img
+            align_row = r_best
+            zoom_factor = 1.0
+            if raw_fbw < float(min_target_face_px) and raw_fbw >= 20.0:
+                zoom_factor = min(3.5, float(min_target_face_px) / raw_fbw)
+                if zoom_factor > 1.08:
+                    fx, fy, fw_b, fh_b = r_best[:4]
+                    pad_f = max(24.0, max(fw_b, fh_b) * 0.7)
+                    rh, rw = rot_img.shape[:2]
+                    lx1 = max(0, int(round(fx - pad_f)))
+                    ly1 = max(0, int(round(fy - pad_f)))
+                    lx2 = min(rw, int(round(fx + fw_b + pad_f)))
+                    ly2 = min(rh, int(round(fy + fh_b + pad_f)))
+                    lcrop = rot_img[ly1:ly2, lx1:lx2]
+                    if lcrop.size > 0:
+                        align_img = cv2.resize(
+                            lcrop,
+                            (max(16, int(round(lcrop.shape[1] * zoom_factor))), max(16, int(round(lcrop.shape[0] * zoom_factor)))),
+                            interpolation=cv2.INTER_CUBIC,
+                        )
+                        lrow = r_best.copy()
+                        lrow[0] = (fx - lx1) * zoom_factor
+                        lrow[1] = (fy - ly1) * zoom_factor
+                        lrow[2] = fw_b * zoom_factor
+                        lrow[3] = fh_b * zoom_factor
+                        lrow[4:14:2] = (r_best[4:14:2] - lx1) * zoom_factor
+                        lrow[5:14:2] = (r_best[5:14:2] - ly1) * zoom_factor
+                        align_row = lrow
+
+            with self._lock:
+                aligned = self.recognizer.alignCrop(align_img, align_row)
+            gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
+            lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+            total_zoom = upscale * zoom_factor
+            min_allowed_orig = 32.0 if (total_zoom > 1.2 and det_score >= 0.80) else MIN_RECOG_FACE_WIDTH
+            min_blur = 22.0 if total_zoom > 1.3 else MIN_RECOG_BLUR_VAR
+            reject_reason = ""
+            if orig_face_w < min_allowed_orig:
+                reject_reason = "too small"
+            elif lap_var < min_blur:
+                reject_reason = "blurry"
+            elif det_score < MIN_RECOG_DET_SCORE:
+                reject_reason = "low detection score"
+
+            quality_ok = reject_reason == ""
+            feat_vec: np.ndarray | None = None
+            if quality_ok:
+                with self._lock:
+                    feat = self.recognizer.feature(aligned)
+                feat_vec = feat.astype(np.float32)
+
+            fb = r_best[:4]
+            abs_box = self._map_affine_box(
+                float(fb[0]),
+                float(fb[1]),
+                float(fb[0] + fb[2]),
+                float(fb[1] + fb[3]),
+                inv_mat,
+                upscale,
+                cx1,
+                cy1,
+                fw,
+                fh,
+            )
+            cand = {
+                "face_box": abs_box,
+                "det_score": det_score,
+                "face_width": float(orig_face_w),
+                "blur_var": lap_var,
+                "quality_ok": quality_ok,
+                "reject_reason": reject_reason,
+                "embedding": feat_vec,
+                "aligned_crop": aligned,
+                "rotation_angle": int(round(ang)) % 360,
+            }
+            if best_item is None or (
+                bool(cand["quality_ok"]),
+                cand["det_score"] * cand["face_width"],
+            ) > (
+                bool(best_item["quality_ok"]),
+                best_item["det_score"] * best_item["face_width"],
+            ):
+                best_item = cand
+            if quality_ok and det_score >= 0.85:
+                break
+
+        return best_item
+
     def detect_all_faces(
         self,
         frame_bgr: np.ndarray,
         person_boxes: list[list[int]] | None = None,
+        include_all_rotations: bool = False,
     ) -> list[dict[str, Any]]:
-        """Detect faces across full-res upper-head person crops (or full frame if person_boxes is None)."""
+        """Detect faces across standing top-38% / lying full person box (or multi-angle zoom when requested)."""
         fh, fw = frame_bgr.shape[:2]
+        items: list[dict[str, Any]] = []
         raw_hits: list[tuple[np.ndarray, int, int]] = []
 
         if person_boxes is not None:
             if not person_boxes:
                 return []
-            # Inspect the upper head/shoulder crop of each detected person box at full resolution.
-            # This runs 3-5x faster than scanning the empty 4K room and avoids shrinking occluded/distant faces.
+            if include_all_rotations:
+                for pb in person_boxes:
+                    hit = self.detect_face_zoom_and_rotate(frame_bgr, pb)
+                    if hit is not None:
+                        items.append(hit)
+                return items
+
             for pb in person_boxes:
                 px1, py1, px2, py2 = pb
                 pw = max(1, px2 - px1)
@@ -378,13 +607,37 @@ class FaceEngine:
                 cx1 = max(0, int(round(px1 - pw * 0.06)))
                 cy1 = max(0, int(round(py1 - ph * 0.06)))
                 cx2 = min(fw, int(round(px2 + pw * 0.06)))
-                cy2 = min(fh, int(round(py1 + ph * 0.48)))
-                if (cx2 - cx1) < 20 or (cy2 - cy1) < 20:
+                cy2 = min(fh, int(round(py2 + ph * 0.06)))
+                cw = cx2 - cx1
+                ch = cy2 - cy1
+                if cw < 20 or ch < 20:
                     continue
-                sub = self._detect_raw(frame_bgr[cy1:cy2, cx1:cx2], min_dim=180, max_dim=480)
-                if sub is not None:
+                crop = frame_bgr[cy1:cy2, cx1:cx2]
+                sub = self._detect_raw(crop, min_dim=260, max_dim=640)
+                if sub is not None and len(sub) > 0:
                     for sr in sub:
+                        fbw = float(sr[2])
+                        if fbw < 80.0 and max(cw, ch) > 640:
+                            fx, fy, _, fbh = sr[:4]
+                            rx1 = max(0, int(round(cx1 + fx - fbw * 0.6)))
+                            ry1 = max(0, int(round(cy1 + fy - fbh * 0.6)))
+                            rx2 = min(fw, int(round(cx1 + fx + fbw * 1.6)))
+                            ry2 = min(fh, int(round(cy1 + fy + fbh * 1.6)))
+                            ref = self._detect_raw(frame_bgr[ry1:ry2, rx1:rx2], min_dim=200, max_dim=640)
+                            if ref is not None and len(ref) > 0:
+                                best_r = max(ref, key=lambda r: float(r[14]) * float(r[2]) * float(r[3]))
+                                raw_hits.append((best_r, rx1, ry1))
+                                continue
                         raw_hits.append((sr, cx1, cy1))
+                elif pw >= ph * 1.15:
+                    rot_hit = self.detect_face_zoom_and_rotate(
+                        frame_bgr,
+                        pb,
+                        min_target_face_px=160,
+                        angles=(90, 270, 180, 45, 315),
+                    )
+                    if rot_hit is not None:
+                        items.append(rot_hit)
         else:
             full_faces = self._detect_raw(frame_bgr, min_dim=240, max_dim=960)
             if full_faces is not None:
@@ -403,10 +656,10 @@ class FaceEngine:
                             continue
                     raw_hits.append((row, 0, 0))
 
-        if not raw_hits:
+        for r, ox, oy in raw_hits:
+            items.append(self._extract_face_item(frame_bgr, r, offset_x=ox, offset_y=oy))
+        if not items:
             return []
-
-        items = [self._extract_face_item(frame_bgr, r, offset_x=ox, offset_y=oy) for r, ox, oy in raw_hits]
         items.sort(
             key=lambda it: (
                 bool(it["quality_ok"]),
@@ -1064,32 +1317,136 @@ def box_center_in_zone(
     return cv2.pointPolygonTest(poly, (cx, cy), False) >= 0
 
 
+def _region_hsv_pair(
+    frame_bgr: np.ndarray,
+    rx1: int,
+    ry1: int,
+    rx2: int,
+    ry2: int,
+    exclude_box: list[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    if (rx2 - rx1) < 8 or (ry2 - ry1) < 8:
+        return None
+    crop = frame_bgr[ry1:ry2, rx1:rx2]
+    if crop.size == 0:
+        return None
+    ch, cw = crop.shape[:2]
+    scale = 1.0
+    if max(ch, cw) > 64:
+        scale = 64.0 / float(max(ch, cw))
+        crop = cv2.resize(
+            crop,
+            (max(8, int(round(cw * scale))), max(8, int(round(ch * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+
+    mask: np.ndarray | None = None
+    if exclude_box is not None and len(exclude_box) == 4:
+        fx1, fy1, fx2, fy2 = exclude_box
+        pad = 4
+        ex1 = max(0, int(round((fx1 - pad - rx1) * scale)))
+        ey1 = max(0, int(round((fy1 - pad - ry1) * scale)))
+        ex2 = min(crop.shape[1], int(round((fx2 + pad - rx1) * scale)))
+        ey2 = min(crop.shape[0], int(round((fy2 + pad - ry1) * scale)))
+        if ex2 > ex1 and ey2 > ey1:
+            mask = np.full((crop.shape[0], crop.shape[1]), 255, dtype=np.uint8)
+            mask[ey1:ey2, ex1:ex2] = 0
+            if int(cv2.countNonZero(mask)) < 16:
+                return None
+
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    hs_hist = cv2.calcHist([hsv], [0, 1], mask, [12, 8], [0, 180, 0, 256])
+    vs_hist = cv2.calcHist([hsv], [2, 1], mask, [6, 6], [0, 256, 0, 256])
+    cv2.normalize(hs_hist, hs_hist, alpha=1.0, beta=0.0, norm_type=cv2.NORM_L1)
+    cv2.normalize(vs_hist, vs_hist, alpha=1.0, beta=0.0, norm_type=cv2.NORM_L1)
+    return hs_hist.astype(np.float32), vs_hist.astype(np.float32)
+
+
 def compute_torso_hsv_hist(frame_bgr: np.ndarray | None, bbox: list[int]) -> np.ndarray | None:
-    """Compute a normalized 2D H-S histogram of the person's torso as a tracking tie-breaker."""
+    """Compute a normalized 2D H-S clothing histogram (handles tall standing and wide lying poses)."""
     if frame_bgr is None or frame_bgr.size == 0:
         return None
     fh, fw = frame_bgr.shape[:2]
     x1, y1, x2, y2 = bbox
     bw = max(1, x2 - x1)
     bh = max(1, y2 - y1)
-    tx1 = max(0, int(round(x1 + bw * 0.20)))
-    tx2 = min(fw, int(round(x2 - bw * 0.20)))
-    ty1 = max(0, int(round(y1 + bh * 0.25)))
-    ty2 = min(fh, int(round(y1 + bh * 0.70)))
-    if (tx2 - tx1) < 8 or (ty2 - ty1) < 8:
+    if bw > bh * 1.15:
+        # Lying / horizontal box: sample the central body area along the wide axis
+        tx1 = max(0, int(round(x1 + bw * 0.16)))
+        tx2 = min(fw, int(round(x2 - bw * 0.16)))
+        ty1 = max(0, int(round(y1 + bh * 0.16)))
+        ty2 = min(fh, int(round(y2 - bh * 0.16)))
+    else:
+        tx1 = max(0, int(round(x1 + bw * 0.20)))
+        tx2 = min(fw, int(round(x2 - bw * 0.20)))
+        ty1 = max(0, int(round(y1 + bh * 0.24)))
+        ty2 = min(fh, int(round(y1 + bh * 0.78)))
+    pair = _region_hsv_pair(frame_bgr, tx1, ty1, tx2, ty2)
+    return pair[0] if pair is not None else None
+
+
+def compute_appearance_signature(
+    frame_bgr: np.ndarray | None,
+    bbox: list[int],
+    face_box: list[int] | None = None,
+) -> dict[str, Any] | None:
+    """Compute upper-body and lower-body HSV color histograms (excluding face region)."""
+    if frame_bgr is None or frame_bgr.size == 0:
         return None
-    crop = frame_bgr[ty1:ty2, tx1:tx2]
-    if max(crop.shape[:2]) > 64:
-        scale = 64.0 / float(max(crop.shape[:2]))
-        crop = cv2.resize(
-            crop,
-            (max(8, int(round(crop.shape[1] * scale))), max(8, int(round(crop.shape[0] * scale)))),
-            interpolation=cv2.INTER_AREA,
-        )
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    hist = cv2.calcHist([hsv], [0, 1], None, [12, 8], [0, 180, 0, 256])
-    cv2.normalize(hist, hist, alpha=1.0, beta=0.0, norm_type=cv2.NORM_L1)
-    return hist.astype(np.float32)
+    fh, fw = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = bbox
+    bw = max(1, x2 - x1)
+    bh = max(1, y2 - y1)
+    if bw < 20 or bh < 32:
+        return None
+
+    tx1 = max(0, int(round(x1 + bw * 0.18)))
+    tx2 = min(fw, int(round(x2 - bw * 0.18)))
+    ty1 = max(0, int(round(y1 + bh * 0.22)))
+    ty2 = min(fh, int(round(y1 + bh * 0.58)))
+    torso_pair = _region_hsv_pair(frame_bgr, tx1, ty1, tx2, ty2, exclude_box=face_box)
+    if torso_pair is None:
+        return None
+
+    lx1 = max(0, int(round(x1 + bw * 0.22)))
+    lx2 = min(fw, int(round(x2 - bw * 0.22)))
+    ly1 = max(0, int(round(y1 + bh * 0.58)))
+    ly2 = min(fh, int(round(y1 + bh * 0.94)))
+    legs_pair = _region_hsv_pair(frame_bgr, lx1, ly1, lx2, ly2) if (ly2 - ly1) >= max(12, int(bh * 0.18)) else None
+
+    return {
+        "torso_pair": torso_pair,
+        "legs_pair": legs_pair,
+    }
+
+
+def _pair_hist_sim(pair_a: tuple[np.ndarray, np.ndarray], pair_b: tuple[np.ndarray, np.ndarray]) -> float:
+    hs_d = float(cv2.compareHist(pair_a[0], pair_b[0], cv2.HISTCMP_BHATTACHARYYA))
+    vs_d = float(cv2.compareHist(pair_a[1], pair_b[1], cv2.HISTCMP_BHATTACHARYYA))
+    hs_sim = max(0.0, min(1.0, 1.0 - hs_d))
+    vs_sim = max(0.0, min(1.0, 1.0 - vs_d))
+    return 0.60 * hs_sim + 0.40 * vs_sim
+
+
+def compare_appearance_signatures(sig_a: dict[str, Any] | None, sig_b: dict[str, Any] | None) -> float:
+    if not sig_a or not sig_b:
+        return 0.0
+    total_w = 0.0
+    weighted_sum = 0.0
+
+    ta, tb = sig_a.get("torso_pair"), sig_b.get("torso_pair")
+    if ta is not None and tb is not None:
+        weighted_sum += 0.65 * _pair_hist_sim(ta, tb)
+        total_w += 0.65
+
+    la, lb = sig_a.get("legs_pair"), sig_b.get("legs_pair")
+    if la is not None and lb is not None:
+        weighted_sum += 0.35 * _pair_hist_sim(la, lb)
+        total_w += 0.35
+
+    if total_w <= 1e-6:
+        return 0.0
+    return float(weighted_sum / total_w)
 
 
 @dataclass
@@ -1099,12 +1456,19 @@ class PersonTrack:
     det_score: float
     status: str = "verifying"  # "authorized" | "verifying" | "unauthorized"
     locked: bool = False
+    appearance_auth: bool = False
+    auth_method: str = "face"  # "face" | "appearance"
+    appearance_score: float = 0.0
+    appearance_hits: int = 0
+    appearance_miss_hits: int = 0
+    appearance_contradict_votes: int = 0
+    appearance_sig: dict[str, Any] | None = None
     person_id: str | None = None
     person_name: str | None = None
     face_score: float = 0.0
     second_score: float = 0.0
     face_box: list[int] | None = None
-    face_status: str = "no_face"  # "matched" | "unmatched" | "unverified" | "verifying" | "no_face" | "tracked"
+    face_status: str = "no_face"  # "matched" | "unmatched" | "unverified" | "verifying" | "no_face" | "tracked" | "appearance"
     last_auth_time: float = 0.0
     last_good_own_face_time: float = 0.0
     unauth_since: float | None = None
@@ -1132,41 +1496,285 @@ class PersonTrack:
     vote_count: int = 0
     matched_det_idx: int = -1
     face_quality_ok: bool = False
+    missing_logged: bool = False
+    face_rot_angle: int = 0
+    best_face_crop: np.ndarray | None = None
+    best_face_crop_score: float = 0.0
+    manual_confirm_time: float = 0.0
 
 
 class PersonTracker:
-    """Stable multi-person identity tracker with Hungarian assignment, HSV cue, and lock safety."""
+    """Stable multi-person identity tracker with Hungarian assignment, 60s relink, and 12h appearance memory."""
 
     def __init__(
         self,
         auth_grace_seconds: float = 60.0,
-        max_track_age: float = 8.0,
-        relink_max_seconds: float = 20.0,
+        max_track_age: float = 10.0,
+        relink_max_seconds: float = 60.0,
         vote_required: int = DEFAULT_VOTE_REQUIRED,
         vote_window: int = DEFAULT_VOTE_WINDOW,
+        unverified_to_unauth_seconds: float = DEFAULT_UNVERIFIED_TO_UNAUTH_SECONDS,
     ) -> None:
         self.auth_grace_seconds = max(60.0, float(auth_grace_seconds))
-        self.max_track_age = max(8.0, float(max_track_age))
-        self.relink_max_seconds = max(20.0, float(relink_max_seconds))
+        self.max_track_age = max(10.0, float(max_track_age))
+        self.relink_max_seconds = max(60.0, float(relink_max_seconds))
         self.vote_window = max(3, min(12, int(vote_window)))
         self.vote_required = max(1, min(self.vote_window, int(vote_required)))
+        self.unverified_to_unauth_seconds = max(3.0, min(120.0, float(unverified_to_unauth_seconds)))
         self._next_id = 1
         self._tracks: dict[int, PersonTrack] = {}
         self._lost_tracks: dict[int, PersonTrack] = {}
+        self._appearance_memory: dict[str, dict[str, Any]] = {}
+        self._recent_stranger_apps: deque[tuple[float, dict[str, Any]]] = deque(maxlen=16)
         self._last_registry_version = -1
         self.last_events: list[str] = []
 
     def reset(self) -> None:
         self._tracks.clear()
         self._lost_tracks.clear()
+        self._appearance_memory.clear()
+        self._recent_stranger_apps.clear()
         self.last_events.clear()
 
     def get_active_ids(self) -> set[int]:
         return set(self._tracks.keys())
 
+    def _record_appearance(self, pid: str, pname: str, sig: dict[str, Any] | None, now: float) -> None:
+        if sig is None:
+            return
+        bucket = self._appearance_memory.get(pid)
+        if bucket is None:
+            self._appearance_memory[pid] = {
+                "person_id": pid,
+                "person_name": pname,
+                "signatures": [sig],
+                "updated_at": now,
+            }
+            return
+        bucket["person_name"] = pname
+        bucket["updated_at"] = now
+        sigs: list[dict[str, Any]] = bucket["signatures"]
+        if not sigs:
+            sigs.append(sig)
+            return
+        max_existing = max(compare_appearance_signatures(sig, s) for s in sigs)
+        if max_existing < APPEARANCE_OUTFIT_CHANGE_SIM:
+            sigs[:] = [sig]
+            self.last_events.append(f"appearance signature replaced (new outfit) for {pname}")
+            return
+        if max_existing < 0.97 or len(sigs) < APPEARANCE_MAX_SIGNATURES:
+            sigs.append(sig)
+            if len(sigs) > APPEARANCE_MAX_SIGNATURES:
+                sigs.pop(0)
+        else:
+            sigs[-1] = sig
+
+    def _match_appearance(
+        self,
+        track: PersonTrack,
+        sig: dict[str, Any] | None,
+        all_tracks: list[PersonTrack],
+        now: float,
+        taken_pids: set[str] | None = None,
+    ) -> tuple[str | None, str | None, float, float, str]:
+        """Match an unlocked no-face track cleanly against today's 12h face-confirmed appearance memory."""
+        if sig is None or not self._appearance_memory:
+            return None, None, 0.0, 0.0, "no appearance memory"
+
+        blocked = taken_pids or set()
+        ranked: list[tuple[float, str, str, list[dict[str, Any]]]] = []
+        for pid, bucket in self._appearance_memory.items():
+            if (now - float(bucket["updated_at"])) > APPEARANCE_MEMORY_TTL_SECONDS:
+                continue
+            sigs = bucket.get("signatures") or []
+            if not sigs:
+                continue
+            sims = sorted((compare_appearance_signatures(sig, s) for s in sigs), reverse=True)
+            best_for_person = sims[0] if len(sims) == 1 else (0.7 * sims[0] + 0.3 * sims[1])
+            ranked.append((float(best_for_person), pid, str(bucket["person_name"]), sigs))
+
+        if not ranked:
+            return None, None, 0.0, 0.0, "appearance memory empty"
+
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        best_sim, best_pid, best_name, best_sigs = ranked[0]
+        second_sim = ranked[1][0] if len(ranked) >= 2 else 0.0
+
+        if best_pid in blocked:
+            return None, None, best_sim, second_sim, f"identity {best_name} already assigned to another track"
+        if best_sim < APPEARANCE_THRESHOLD:
+            return None, None, best_sim, second_sim, f"appearance below threshold ({best_sim:.2f})"
+        if len(ranked) >= 2 and (best_sim - second_sim) < APPEARANCE_MARGIN:
+            return None, None, best_sim, second_sim, f"appearance margin small ({best_sim:.2f} vs {second_sim:.2f})"
+
+        for ts_stranger, s_sig in self._recent_stranger_apps:
+            if (now - ts_stranger) <= 600.0:
+                stranger_sim = compare_appearance_signatures(sig, s_sig)
+                if stranger_sim >= best_sim - 0.05 and stranger_sim >= 0.62:
+                    return None, None, best_sim, second_sim, f"appearance matches recent stranger ({stranger_sim:.2f})"
+
+        # Guard: ensure no other track in the frame looks similar
+        for other in all_tracks:
+            if other.track_id == track.track_id:
+                continue
+            if other.locked and other.person_id == best_pid:
+                return None, None, best_sim, second_sim, f"identity {best_name} active on track {other.track_id}"
+            other_sig = other.appearance_sig
+            if other_sig is None:
+                continue
+            other_to_track = compare_appearance_signatures(sig, other_sig)
+            other_to_mem = max((compare_appearance_signatures(other_sig, ms) for ms in best_sigs), default=0.0)
+            if other_to_track >= 0.72 or other_to_mem >= APPEARANCE_AMBIGUOUS_OTHER:
+                return None, None, best_sim, second_sim, f"appearance ambiguous with track {other.track_id}"
+
+        return best_pid, best_name, best_sim, second_sim, "appearance clear match"
+
+    @staticmethod
+    def _pair_box_cost(
+        bbox: list[int],
+        dhist: np.ndarray | None,
+        tb: list[int],
+        pred_bbox: list[float],
+        thist: np.ndarray | None,
+        allow_far_relink: bool = False,
+        max_height_mult: float = 1.25,
+    ) -> tuple[bool, float, float, float, float]:
+        """Return (eligible, cost, iou, center_dist, hsv_dist) tolerant to tall-vs-wide pose shape changes."""
+        dcx = (bbox[0] + bbox[2]) * 0.5
+        dcy = (bbox[1] + bbox[3]) * 0.5
+        dbw = max(40.0, float(bbox[2] - bbox[0]))
+        dbh = max(40.0, float(bbox[3] - bbox[1]))
+        ddiag = max(40.0, math.hypot(dbw, dbh))
+
+        tcx = (tb[0] + tb[2]) * 0.5
+        tcy = (tb[1] + tb[3]) * 0.5
+        pcx = (pred_bbox[0] + pred_bbox[2]) * 0.5
+        pcy = (pred_bbox[1] + pred_bbox[3]) * 0.5
+        tbw = max(40.0, float(tb[2] - tb[0]))
+        tbh = max(40.0, float(tb[3] - tb[1]))
+        tdiag = max(40.0, math.hypot(tbw, tbh))
+
+        iou = max(_iou(bbox, pred_bbox), _iou(bbox, tb))
+        dist_pred = math.hypot(dcx - pcx, dcy - pcy)
+        dist_raw = math.hypot(dcx - tcx, dcy - tcy)
+        center_dist = min(dist_pred, dist_raw)
+
+        # Allow aspect ratio to flip from tall (standing) to wide (lying) without penalizing shape
+        ref_scale = max(60.0, 0.5 * (ddiag + tdiag), max(dbw, dbh, tbw, tbh) * 0.90)
+        norm_dist = center_dist / ref_scale
+        ref_height = max(dbh, tbh, tbw * 0.65 if allow_far_relink else 0.0, dbw * 0.65 if allow_far_relink else 0.0)
+        within_height_gate = center_dist <= max_height_mult * ref_height
+
+        area_det = max(1.0, float(bbox[2] - bbox[0]) * float(bbox[3] - bbox[1]))
+        area_trk = max(1.0, float(tb[2] - tb[0]) * float(tb[3] - tb[1]))
+        area_ratio = max(area_det / area_trk, area_trk / area_det)
+        if area_ratio > 5.5 and iou < 0.15:
+            return False, 1e6, iou, center_dist, 1.0
+
+        if dhist is not None and thist is not None:
+            hsv_dist = float(cv2.compareHist(dhist, thist, cv2.HISTCMP_BHATTACHARYYA))
+        else:
+            hsv_dist = 0.35
+
+        if allow_far_relink:
+            if not within_height_gate and norm_dist > 1.45:
+                return False, 1e6, iou, center_dist, hsv_dist
+            if dhist is not None and thist is not None and hsv_dist > 0.62:
+                return False, 1e6, iou, center_dist, hsv_dist
+            area_cost = min(1.0, math.log(max(1.0, area_ratio)) / math.log(5.5))
+            cost = max(0.0, (1.0 - iou) * 0.12 + min(1.5, norm_dist) * 0.32 + area_cost * 0.10 + hsv_dist * 0.46)
+            return True, cost, iou, center_dist, hsv_dist
+
+        if iou < 0.05 and norm_dist > 0.95 and not (within_height_gate and hsv_dist <= 0.55):
+            return False, 1e6, iou, center_dist, hsv_dist
+
+        area_cost = min(1.0, math.log(max(1.0, area_ratio)) / math.log(5.5))
+        cost = (
+            (1.0 - iou) * 0.28
+            + min(1.0, norm_dist) * 0.30
+            + area_cost * 0.12
+            + min(1.0, max(0.0, hsv_dist)) * 0.30
+        )
+        return True, cost, iou, center_dist, hsv_dist
+
+    def _nearest_lost_info(
+        self,
+        bbox: list[int],
+        dhist: np.ndarray | None,
+    ) -> tuple[PersonTrack, float, float, float] | None:
+        """Return (nearest_lost_track, iou, center_dist, hist_sim) for diagnostic logging."""
+        if not self._lost_tracks:
+            return None
+        dcx = (bbox[0] + bbox[2]) * 0.5
+        dcy = (bbox[1] + bbox[3]) * 0.5
+        best: tuple[float, PersonTrack, float, float, float] | None = None
+        for lt in self._lost_tracks.values():
+            tb = lt.bbox
+            lcx = (tb[0] + tb[2]) * 0.5
+            lcy = (tb[1] + tb[3]) * 0.5
+            cdist = math.hypot(dcx - lcx, dcy - lcy)
+            iou_val = _iou(bbox, tb)
+            if dhist is not None and lt.torso_hist is not None:
+                hsim = max(0.0, min(1.0, 1.0 - float(cv2.compareHist(dhist, lt.torso_hist, cv2.HISTCMP_BHATTACHARYYA))))
+            else:
+                hsim = 0.0
+            if best is None or cdist < best[0]:
+                best = (cdist, lt, iou_val, cdist, hsim)
+        return None if best is None else (best[1], best[2], best[3], best[4])
+
+    def manual_confirm(
+        self,
+        track_id: int,
+        person_id: str,
+        person_name: str,
+        now: float | None = None,
+    ) -> PersonTrack | None:
+        """Manually lock a registered person onto a live track for this session (no stored face edits)."""
+        if now is None:
+            now = time.monotonic()
+        target = self._tracks.get(track_id)
+        if target is None and track_id in self._lost_tracks:
+            target = self._lost_tracks.pop(track_id)
+            self._tracks[track_id] = target
+        if target is None:
+            return None
+
+        # Keep 1-to-1 uniqueness across active tracks
+        for tid, tr in list(self._tracks.items()):
+            if tid != track_id and tr.person_id == person_id and tr.status == "authorized":
+                self._drop_lock(tr, f"identity {person_name} manually assigned to track {track_id}", now)
+
+        target.locked = True
+        target.appearance_auth = False
+        target.auth_method = "manual"
+        target.person_id = person_id
+        target.person_name = person_name
+        target.status = "authorized"
+        target.face_status = "manual"
+        target.manual_confirm_time = now
+        target.last_auth_time = now
+        target.unauth_since = None
+        target.unverified_since = None
+        target.consecutive_clear_stranger = 0
+        target.consecutive_stranger_locked = 0
+        target.contradictory_other_votes = 0
+        target.contradictory_other_pid = None
+        target.debug_best_name = f"{person_name} M"
+        target.debug_reject_reason = "manually confirmed by operator"
+        ev = f"manually confirmed by operator: id={track_id} name={person_name}"
+        target.track_event = ev
+        self.last_events.append(ev)
+        return target
+
     def _drop_lock(self, track: PersonTrack, reason: str, now: float) -> None:
         old_name = track.person_name or "unknown"
         track.locked = False
+        track.appearance_auth = False
+        track.auth_method = "face"
+        track.appearance_score = 0.0
+        track.appearance_hits = 0
+        track.appearance_miss_hits = 0
+        track.appearance_contradict_votes = 0
         track.person_id = None
         track.person_name = None
         track.status = "verifying"
@@ -1203,6 +1811,8 @@ class PersonTracker:
             for t in list(self._tracks.values()) + list(self._lost_tracks.values()):
                 t.status = "verifying"
                 t.locked = False
+                t.appearance_auth = False
+                t.auth_method = "face"
                 t.person_id = None
                 t.person_name = None
                 t.last_auth_time = 0.0
@@ -1210,23 +1820,45 @@ class PersonTracker:
                 t.consecutive_unmatched = 0
                 t.consecutive_clear_stranger = 0
                 t.consecutive_stranger_locked = 0
+                t.appearance_contradict_votes = 0
                 t.contradictory_other_pid = None
                 t.contradictory_other_votes = 0
                 t.vote_history.clear()
                 t.unauth_since = None
                 t.unverified_since = now
+            self._appearance_memory.clear()
+            self._recent_stranger_apps.clear()
             self._last_registry_version = registry_version
 
-        # Archive expired active tracks into _lost_tracks for 20s re-linking.
+        # Expire today's in-memory appearance signatures after 12 hours
+        expired_app_pids = [
+            pid
+            for pid, bucket in self._appearance_memory.items()
+            if (now - float(bucket.get("updated_at", 0.0))) > APPEARANCE_MEMORY_TTL_SECONDS
+        ]
+        for pid in expired_app_pids:
+            self._appearance_memory.pop(pid, None)
+        while self._recent_stranger_apps and (now - self._recent_stranger_apps[0][0]) > 600.0:
+            self._recent_stranger_apps.popleft()
+
+        # Archive expired active tracks into _lost_tracks for 60s re-linking.
         stale_ids = [tid for tid, t in self._tracks.items() if (now - t.last_seen) > self.max_track_age]
         for tid in stale_ids:
             expired_track = self._tracks.pop(tid)
+            if expired_track.auth_method == "manual":
+                # Manual confirm expires when the track ends (never persists across track re-link)
+                expired_track.locked = False
+                expired_track.auth_method = "face"
+                expired_track.person_id = None
+                expired_track.person_name = None
+                expired_track.manual_confirm_time = 0.0
+                expired_track.status = "verifying"
             self._lost_tracks[tid] = expired_track
             self.last_events.append(
-                f"track expired: track_id={tid} name={expired_track.person_name or expired_track.status} age_s={now - expired_track.last_seen:.1f}"
+                f"old track expired: id={tid} name={expired_track.person_name or expired_track.status} age_s={now - expired_track.last_seen:.1f}"
             )
 
-        # Drop lost tracks older than relink_max_seconds (20s).
+        # Drop lost tracks older than relink_max_seconds (60s).
         dead_lost = [tid for tid, t in self._lost_tracks.items() if (now - t.last_seen) > self.relink_max_seconds]
         for tid in dead_lost:
             self._lost_tracks.pop(tid, None)
@@ -1235,9 +1867,13 @@ class PersonTracker:
             compute_torso_hsv_hist(frame_bgr, det["bbox"]) if frame_bgr is not None else None
             for det in detections
         ]
+        det_apps = [
+            compute_appearance_signature(frame_bgr, det["bbox"], face_box=det.get("face_box")) if frame_bgr is not None else None
+            for det in detections
+        ]
 
         # Pass 1: Global Hungarian 1-to-1 matching against active tracks
-        # using IoU + velocity-predicted distance + HSV torso color histogram.
+        # using IoU, normalized center distance, area-ratio tolerance, velocity prediction, and HSV clothing similarity.
         invalid_cost = 1e6
         matched_det_to_tid: dict[int, int] = {}
         matched_pair_hsv: dict[int, float] = {}
@@ -1249,34 +1885,30 @@ class PersonTracker:
                 bbox = det["bbox"]
                 dcx = (bbox[0] + bbox[2]) * 0.5
                 dcy = (bbox[1] + bbox[3]) * 0.5
-                ddiag = max(40.0, math.hypot(bbox[2] - bbox[0], bbox[3] - bbox[1]))
+                dbh = max(40.0, float(bbox[3] - bbox[1]))
                 dhist = det_hists[det_idx]
 
                 for t_col, tid in enumerate(active_tids):
                     track = self._tracks[tid]
                     dt = min(5.0, max(0.0, now - track.last_seen))
-                    pred_dx = track.vx * dt
-                    pred_dy = track.vy * dt
                     tb = track.bbox
                     pred_bbox = [
-                        tb[0] + pred_dx,
-                        tb[1] + pred_dy,
-                        tb[2] + pred_dx,
-                        tb[3] + pred_dy,
+                        tb[0] + track.vx * dt,
+                        tb[1] + track.vy * dt,
+                        tb[2] + track.vx * dt,
+                        tb[3] + track.vy * dt,
                     ]
-                    pcx = (pred_bbox[0] + pred_bbox[2]) * 0.5
-                    pcy = (pred_bbox[1] + pred_bbox[3]) * 0.5
-                    tdiag = max(40.0, math.hypot(tb[2] - tb[0], tb[3] - tb[1]))
-
-                    iou = max(_iou(bbox, pred_bbox), _iou(bbox, tb))
-                    norm_dist = math.hypot(dcx - pcx, dcy - pcy) / max(40.0, 0.5 * (ddiag + tdiag))
-                    if iou < 0.08 and norm_dist > 0.70:
+                    ok, cost, _, _, hsv_dist = self._pair_box_cost(
+                        bbox,
+                        dhist,
+                        tb,
+                        pred_bbox,
+                        track.torso_hist,
+                        allow_far_relink=False,
+                        max_height_mult=1.25,
+                    )
+                    if not ok:
                         continue
-
-                    if dhist is not None and track.torso_hist is not None:
-                        hsv_dist = float(cv2.compareHist(dhist, track.torso_hist, cv2.HISTCMP_BHATTACHARYYA))
-                    else:
-                        hsv_dist = 0.35
 
                     # Avoid stealing a track when clothes strongly mismatch AND a recently lost track matches well.
                     if hsv_dist > 0.65 and dhist is not None and self._lost_tracks:
@@ -1284,36 +1916,40 @@ class PersonTracker:
                             (now - lt.last_seen) <= self.relink_max_seconds
                             and lt.torso_hist is not None
                             and float(cv2.compareHist(dhist, lt.torso_hist, cv2.HISTCMP_BHATTACHARYYA)) <= 0.40
-                            and (math.hypot(dcx - (lt.bbox[0] + lt.bbox[2]) * 0.5, dcy - (lt.bbox[1] + lt.bbox[3]) * 0.5) / ddiag) <= 1.35
+                            and math.hypot(dcx - (lt.bbox[0] + lt.bbox[2]) * 0.5, dcy - (lt.bbox[1] + lt.bbox[3]) * 0.5)
+                            <= 1.5 * max(dbh, float(lt.bbox[3] - lt.bbox[1]))
                             for lt in self._lost_tracks.values()
                         )
                         if has_lost_match:
                             continue
 
                     hsv_mat[det_idx, t_col] = hsv_dist
-                    cost_mat[det_idx, t_col] = (
-                        (1.0 - iou) * 0.42
-                        + min(1.0, norm_dist) * 0.30
-                        + min(1.0, max(0.0, hsv_dist)) * 0.28
-                    )
+                    cost_mat[det_idx, t_col] = cost
 
             for r_idx, c_idx in _hungarian_match(cost_mat, invalid_cost=1e5, dummy_cost=10.0):
                 tid = active_tids[c_idx]
                 matched_det_to_tid[r_idx] = tid
                 matched_pair_hsv[r_idx] = float(hsv_mat[r_idx, c_idx])
 
-        # Pass 2: Global Hungarian re-linking of unmatched detections to recently lost tracks (within 20s).
+        # Log any active track that disappeared from current detections before expiration
+        matched_active_tids = set(matched_det_to_tid.values())
+        for tid, track in self._tracks.items():
+            if tid not in matched_active_tids and not track.missing_logged:
+                track.missing_logged = True
+                self.last_events.append(f"track lost: id={tid} name={track.person_name or track.status}")
+
+        # Pass 2: Global Hungarian re-linking of unmatched detections to recently lost tracks
+        # within 1.5 box heights and similar clothing HSV, within relink_max_seconds (60s).
         unmatched_det_indices = [i for i in range(len(detections)) if i not in matched_det_to_tid]
         lost_tids = list(self._lost_tracks.keys())
         relinked_det_indices: set[int] = set()
+        relink_metrics: dict[int, tuple[float, float, float]] = {}
         if unmatched_det_indices and lost_tids:
             relink_cost = np.full((len(unmatched_det_indices), len(lost_tids)), invalid_cost, dtype=np.float64)
             relink_hsv = np.full((len(unmatched_det_indices), len(lost_tids)), 0.30, dtype=np.float64)
+            relink_raw: dict[tuple[int, int], tuple[float, float, float]] = {}
             for row_i, det_idx in enumerate(unmatched_det_indices):
                 bbox = detections[det_idx]["bbox"]
-                dcx = (bbox[0] + bbox[2]) * 0.5
-                dcy = (bbox[1] + bbox[3]) * 0.5
-                ddiag = max(40.0, math.hypot(bbox[2] - bbox[0], bbox[3] - bbox[1]))
                 dhist = det_hists[det_idx]
 
                 for col_j, tid in enumerate(lost_tids):
@@ -1322,25 +1958,29 @@ class PersonTracker:
                     if gap > self.relink_max_seconds:
                         continue
                     tb = lost_t.bbox
-                    lcx = (tb[0] + tb[2]) * 0.5 + lost_t.vx * min(2.0, gap)
-                    lcy = (tb[1] + tb[3]) * 0.5 + lost_t.vy * min(2.0, gap)
-                    tdiag = max(40.0, math.hypot(tb[2] - tb[0], tb[3] - tb[1]))
-                    norm_dist = math.hypot(dcx - lcx, dcy - lcy) / max(60.0, 0.5 * (ddiag + tdiag))
-                    if norm_dist > 1.35:
+                    pred_tb = [
+                        tb[0] + lost_t.vx * min(2.0, gap),
+                        tb[1] + lost_t.vy * min(2.0, gap),
+                        tb[2] + lost_t.vx * min(2.0, gap),
+                        tb[3] + lost_t.vy * min(2.0, gap),
+                    ]
+                    ok, cost, iou_val, cdist, hsv_dist = self._pair_box_cost(
+                        bbox,
+                        dhist,
+                        tb,
+                        pred_tb,
+                        lost_t.torso_hist,
+                        allow_far_relink=True,
+                        max_height_mult=1.50,
+                    )
+                    hsim = max(0.0, min(1.0, 1.0 - hsv_dist)) if (dhist is not None and lost_t.torso_hist is not None) else 0.0
+                    relink_raw[(det_idx, tid)] = (iou_val, cdist, hsim)
+                    if not ok:
                         continue
 
-                    if dhist is not None and lost_t.torso_hist is not None:
-                        hsv_dist = float(cv2.compareHist(dhist, lost_t.torso_hist, cv2.HISTCMP_BHATTACHARYYA))
-                        if hsv_dist > 0.52:
-                            continue
-                    else:
-                        if norm_dist > 0.70:
-                            continue
-                        hsv_dist = 0.30
-
-                    bonus = -0.05 if lost_t.locked else 0.0
+                    bonus = -0.05 if (lost_t.locked or lost_t.appearance_auth) else 0.0
                     relink_hsv[row_i, col_j] = hsv_dist
-                    relink_cost[row_i, col_j] = max(0.0, norm_dist * 0.40 + hsv_dist * 0.60 + bonus)
+                    relink_cost[row_i, col_j] = max(0.0, cost + bonus)
 
             for r_idx, c_idx in _hungarian_match(relink_cost, invalid_cost=1e5, dummy_cost=10.0):
                 det_idx = unmatched_det_indices[r_idx]
@@ -1350,21 +1990,45 @@ class PersonTracker:
                 matched_det_to_tid[det_idx] = tid
                 matched_pair_hsv[det_idx] = float(relink_hsv[r_idx, c_idx])
                 relinked_det_indices.add(det_idx)
+                relink_metrics[det_idx] = relink_raw.get((det_idx, tid), (0.0, 0.0, 0.0))
 
         active_tracks: list[PersonTrack] = []
+        track_face_info: dict[int, tuple[bool, bool, str | None, str | None]] = {}
         for det_idx, det in enumerate(detections):
             bbox = det["bbox"]
             dhist = det_hists[det_idx]
+            dapp = det_apps[det_idx]
             dcx = (bbox[0] + bbox[2]) * 0.5
             dcy = (bbox[1] + bbox[3]) * 0.5
+            dbw = max(40.0, float(bbox[2] - bbox[0]))
             best_tid = matched_det_to_tid.get(det_idx)
 
             max_other_iou = 0.0
+            has_nearby_competitor = False
             for other_idx, other_det in enumerate(detections):
-                if other_idx != det_idx:
-                    max_other_iou = max(max_other_iou, _iou(bbox, other_det["bbox"]))
+                if other_idx == det_idx:
+                    continue
+                ob = other_det["bbox"]
+                max_other_iou = max(max_other_iou, _iou(bbox, ob))
+                ocx = (ob[0] + ob[2]) * 0.5
+                ocy = (ob[1] + ob[3]) * 0.5
+                obw = max(40.0, float(ob[2] - ob[0]))
+                if math.hypot(dcx - ocx, dcy - ocy) <= 2.5 * max(dbw, obw):
+                    has_nearby_competitor = True
+            if not has_nearby_competitor:
+                for otid, otr in list(self._tracks.items()) + list(self._lost_tracks.items()):
+                    if otid == best_tid:
+                        continue
+                    ob = otr.bbox
+                    ocx = (ob[0] + ob[2]) * 0.5
+                    ocy = (ob[1] + ob[3]) * 0.5
+                    obw = max(40.0, float(ob[2] - ob[0]))
+                    if math.hypot(dcx - ocx, dcy - ocy) <= 2.2 * max(dbw, obw):
+                        has_nearby_competitor = True
+                        break
 
             if best_tid is None:
+                nearest_lost = self._nearest_lost_info(bbox, dhist)
                 track = PersonTrack(
                     track_id=self._next_id,
                     bbox=bbox,
@@ -1373,17 +2037,25 @@ class PersonTracker:
                     unverified_since=now,
                     last_seen=now,
                     torso_hist=dhist if max_other_iou <= 0.30 else None,
-                    track_event="new track id",
+                    appearance_sig=dapp if max_other_iou <= 0.30 else None,
+                    track_event="new track created",
                     matched_det_idx=det_idx,
                 )
                 self._next_id += 1
                 self._tracks[track.track_id] = track
-                self.last_events.append(f"new track id={track.track_id}")
+                if nearest_lost is not None:
+                    lt, lt_iou, lt_cdist, lt_hsim = nearest_lost
+                    self.last_events.append(
+                        f"new track created: id={track.track_id} (nearest lost id={lt.track_id} {lt.person_name or lt.status}: IoU={lt_iou:.3f}, center_dist={lt_cdist:.1f}px, hist_sim={lt_hsim:.3f})"
+                    )
+                else:
+                    self.last_events.append(f"new track created: id={track.track_id}")
             else:
                 track = self._tracks[best_tid]
+                track.missing_logged = False
                 old_cx = (track.bbox[0] + track.bbox[2]) * 0.5
                 old_cy = (track.bbox[1] + track.bbox[3]) * 0.5
-                old_bw = max(1.0, float(track.bbox[2] - track.bbox[0]))
+                old_scale = max(1.0, float(max(track.bbox[2] - track.bbox[0], track.bbox[3] - track.bbox[1])))
                 jump_px = math.hypot(dcx - old_cx, dcy - old_cy)
 
                 dt_vel = max(0.05, now - track.last_seen)
@@ -1397,36 +2069,27 @@ class PersonTracker:
                 track.det_score = det["score"]
                 track.last_seen = now
                 track.matched_det_idx = det_idx
+                if dapp is not None and max_other_iou <= 0.30:
+                    track.appearance_sig = dapp
 
-                if jump_px > 0.6 * old_bw:
+                if jump_px > 0.75 * old_scale:
                     self.last_events.append(
-                        f"track {track.track_id} center moved {jump_px:.1f} px in one update (ratio={jump_px / old_bw:.2f}x width)"
+                        f"track {track.track_id} center moved {jump_px:.1f} px in one update (ratio={jump_px / old_scale:.2f}x max_dim)"
                     )
 
                 if det_idx in relinked_det_indices:
-                    track.track_event = "relinked lost track"
+                    track.track_event = "re-linked to track"
+                    r_iou, r_cdist, r_hsim = relink_metrics.get(det_idx, (0.0, 0.0, 0.0))
                     self.last_events.append(
-                        f"relinked track id={track.track_id} (locked={track.person_name or 'none'})"
+                        f"re-linked to track {track.track_id} name={track.person_name or 'none'} (IoU={r_iou:.3f}, center_dist={r_cdist:.1f}px, hist_sim={r_hsim:.3f})"
                     )
                 else:
                     track.track_event = ""
 
-                # Lock safety check 1: Drop lock if box center jumped > 1.5x box width in a single update
-                if track.locked and jump_px > 1.5 * old_bw:
-                    self._drop_lock(track, f"box jump {jump_px:.0f}px > 1.5x width", now)
-
-                # Lock safety check 2: Drop lock if torso color histogram changed strongly on clean non-overlapping view
                 pair_hsv = matched_pair_hsv.get(det_idx, 0.0)
                 track.last_hsv_dist = pair_hsv
                 if dhist is not None and track.torso_hist is not None and max_other_iou <= 0.30:
-                    if pair_hsv >= 0.65:
-                        track.consecutive_hsv_mismatch += 1
-                    else:
-                        track.consecutive_hsv_mismatch = 0
-                    if track.locked and (pair_hsv >= 0.72 or track.consecutive_hsv_mismatch >= 2):
-                        self._drop_lock(track, f"torso color changed strongly (hsv={pair_hsv:.2f})", now)
-                        track.torso_hist = dhist
-                    elif track.consecutive_hsv_mismatch == 0:
+                    if pair_hsv < 0.65:
                         blended = 0.85 * track.torso_hist + 0.15 * dhist
                         cv2.normalize(blended, blended, alpha=1.0, beta=0.0, norm_type=cv2.NORM_L1)
                         track.torso_hist = blended
@@ -1435,17 +2098,31 @@ class PersonTracker:
 
             face_eval_performed = bool(det.get("face_eval_performed", True))
             if not face_eval_performed:
-                # Intermediate RF-DETR-only cycle (between 1/sec face checks): keep existing lock/status intact
-                # unless lock safety above already dropped it!
-                if track.status == "authorized" and not track.locked:
+                if track.status == "authorized" and not (track.locked or track.appearance_auth):
                     track.status = "verifying"
+                track_face_info[track.track_id] = (
+                    track.face_box is not None and track.face_width >= MIN_RECOG_FACE_WIDTH and track.face_quality_ok,
+                    track.face_quality_ok,
+                    track.person_id if track.face_status == "matched" else None,
+                    track.person_name if track.face_status == "matched" else None,
+                )
                 active_tracks.append(track)
                 continue
 
             has_face = det.get("face_box") is not None
             quality_ok = bool(det.get("quality_ok", True))
             face_width = float(det.get("face_width", 80.0 if has_face else 0.0))
-            is_clear_good_face = has_face and quality_ok and face_width >= 80.0
+            face_det_score = float(det.get("face_det_score", 0.0))
+            face_blur_var = float(det.get("blur_var", 0.0))
+            # Dropping an already-locked track requires a genuinely clear, un-occluded face (>=80px, det>=0.85)
+            is_clear_good_face = (
+                has_face
+                and quality_ok
+                and face_width >= 80.0
+                and face_det_score >= 0.85
+                and face_blur_var >= 50.0
+            )
+            has_usable_face = has_face and quality_ok and face_width >= MIN_RECOG_FACE_WIDTH
             raw_matched_pid = det.get("matched_person_id") if quality_ok else None
             raw_matched_name = det.get("matched_person_name") if quality_ok else None
             face_matched = raw_matched_pid is not None
@@ -1453,14 +2130,38 @@ class PersonTracker:
             track.face_box = det.get("face_box")
             track.face_quality_ok = bool(has_face and quality_ok)
             track.face_width = face_width if has_face else 0.0
+            track.face_rot_angle = int(det.get("rotation_angle", track.face_rot_angle if not has_face else 0))
             track.face_score = float(det.get("face_score", 0.0))
             track.second_score = float(det.get("second_score", 0.0))
             track.debug_face_width = face_width if has_face else 0.0
             track.debug_face_det = float(det.get("face_det_score", 0.0))
             track.debug_blur_var = float(det.get("blur_var", 0.0))
-            track.debug_best_name = str(det.get("candidate_name") or raw_matched_name or "")
+            crop_cand = det.get("aligned_crop")
+            if crop_cand is not None and quality_ok:
+                crop_q = float(det.get("face_det_score", 0.0)) * min(300.0, float(det.get("blur_var", 0.0)) + 1.0)
+                if track.best_face_crop is None or crop_q >= track.best_face_crop_score:
+                    track.best_face_crop = crop_cand
+                    track.best_face_crop_score = crop_q
+            if not track.appearance_auth and track.auth_method != "manual":
+                track.debug_best_name = str(det.get("candidate_name") or raw_matched_name or "")
             raw_reason = str(det.get("reject_reason") or "")
             req_thresh = float(det.get("required_threshold", match_threshold))
+
+            track_face_info[track.track_id] = (has_usable_face, quality_ok, raw_matched_pid, raw_matched_name)
+
+            # Manual override hold (expires after 12 hours or when track ends)
+            if track.locked and track.auth_method == "manual" and track.person_id is not None:
+                if (now - track.manual_confirm_time) >= 12.0 * 3600.0:
+                    track.manual_confirm_time = 0.0
+                    self._drop_lock(track, "manual confirm expired after 12h", now)
+                else:
+                    track.status = "authorized"
+                    track.auth_method = "manual"
+                    track.face_status = "manual"
+                    track.unauth_since = None
+                    track.debug_reject_reason = "manually confirmed by operator"
+                    active_tracks.append(track)
+                    continue
 
             # Locked identity safety & maintenance
             if track.locked and track.person_id is not None and track.person_name is not None:
@@ -1473,7 +2174,10 @@ class PersonTracker:
                     track.last_auth_time = now
                     if quality_ok:
                         track.last_good_own_face_time = now
+                        if max_other_iou <= 0.25:
+                            self._record_appearance(track.person_id, track.person_name, track.appearance_sig or dapp, now)
                     track.status = "authorized"
+                    track.auth_method = "face"
                     track.face_status = "matched"
                     track.debug_reject_reason = "accepted"
                     track.unauth_since = None
@@ -1493,6 +2197,7 @@ class PersonTracker:
                         track.vote_history.append((raw_matched_pid, raw_matched_name, track.face_score))
                     else:
                         track.status = "authorized"
+                        track.auth_method = "face"
                         track.face_status = "tracked"
                         track.debug_reject_reason = f"locked hold ({raw_reason or 'other registered'} {track.contradictory_other_votes}/3)"
                         track.unauth_since = None
@@ -1509,27 +2214,47 @@ class PersonTracker:
                         track.consecutive_clear_stranger = 3
                     else:
                         track.status = "authorized"
+                        track.auth_method = "face"
                         track.face_status = "tracked"
                         track.debug_reject_reason = f"locked hold ({raw_reason or 'unmatched'} {track.consecutive_stranger_locked}/3)"
                         track.unauth_since = None
                         active_tracks.append(track)
                         continue
                 else:
-                    # Side profile (<80px), poor quality, or no face -> keep lock safely up to grace period
+                    # Turning away, bending, lying down, hand over face, or missing face must NOT unlock the track.
+                    # Keep the locked identity for as long as the track exists (until 3 good contradicting faces).
                     track.contradictory_other_votes = 0
                     track.contradictory_other_pid = None
                     track.consecutive_stranger_locked = 0
                     track.status = "authorized"
+                    track.auth_method = "face"
                     track.face_status = "tracked"
                     track.unauth_since = None
                     if not has_face:
-                        track.debug_reject_reason = "locked hold (no face)"
+                        track.debug_reject_reason = "locked hold (no face / pose change)"
                     elif not quality_ok:
                         track.debug_reject_reason = f"locked hold ({raw_reason or 'low quality'})"
                     else:
                         track.debug_reject_reason = f"locked hold ({raw_reason or 'small face'})"
                     active_tracks.append(track)
                     continue
+
+            # If authorized via Appearance Memory, check 3 contradicting good face votes
+            if track.appearance_auth and track.person_id is not None:
+                if has_usable_face and raw_matched_pid == track.person_id:
+                    track.appearance_contradict_votes = 0
+                elif has_usable_face and raw_matched_pid != track.person_id:
+                    track.appearance_contradict_votes += 1
+                    if track.appearance_contradict_votes >= 3:
+                        self._drop_lock(
+                            track,
+                            f"appearance contradicted by 3 good face votes ({raw_matched_name or 'unmatched'})",
+                            now,
+                        )
+                        if raw_matched_pid is None and face_width >= 80.0:
+                            track.consecutive_clear_stranger = 3
+                elif not has_usable_face:
+                    track.appearance_contradict_votes = 0
 
             # Track is NOT locked: record good quality votes
             if has_face and quality_ok:
@@ -1563,9 +2288,19 @@ class PersonTracker:
             track.vote_count = winner_votes
 
             if face_matched and winner_pid is not None:
-                # Lock registered identity onto this track
+                # Lock registered identity onto this track & save today's appearance signature
+                if not (track.locked and track.person_id == winner_pid):
+                    self.last_events.append(
+                        f"recognized by face: id={track.track_id} name={winner_name} score={track.face_score:.3f}"
+                    )
+                    self.last_events.append(f"name locked: id={track.track_id} name={winner_name}")
                 track.status = "authorized"
                 track.locked = True
+                track.appearance_auth = False
+                track.auth_method = "face"
+                track.appearance_score = 0.0
+                track.appearance_hits = 0
+                track.appearance_contradict_votes = 0
                 track.person_id = winner_pid
                 track.person_name = winner_name
                 track.face_status = "matched"
@@ -1577,6 +2312,13 @@ class PersonTracker:
                 track.consecutive_unmatched = 0
                 track.consecutive_clear_stranger = 0
                 track.consecutive_stranger_locked = 0
+                if max_other_iou <= 0.25:
+                    self._record_appearance(winner_pid, winner_name, track.appearance_sig or dapp, now)
+            elif track.appearance_auth:
+                track.status = "authorized"
+                track.auth_method = "appearance"
+                track.face_status = "appearance"
+                track.unauth_since = None
             else:
                 if track.unverified_since is None:
                     track.unverified_since = now
@@ -1595,20 +2337,25 @@ class PersonTracker:
                     track.face_status = "no_face"
                     base_reason = "no face"
 
-                # Turn UNAUTHORIZED only after >=5 consecutive clear good faces (>=80px) or >=10s unverified in frame.
-                if track.consecutive_clear_stranger >= 5 or frame_age >= 10.0:
+                # Keep unverified (no box, no alert) for the full unverified_to_unauth_seconds delay (default 10s).
+                if frame_age >= self.unverified_to_unauth_seconds:
+                    prev_st = track.status
                     track.status = "unauthorized"
+                    track.auth_method = "face"
                     track.person_id = None
                     track.person_name = None
-                    track.debug_reject_reason = (
-                        f"5+ non-matching faces ({base_reason})"
-                        if track.consecutive_clear_stranger >= 5
-                        else f"10s unverified timeout ({base_reason})"
-                    )
+                    track.debug_reject_reason = f"{int(round(self.unverified_to_unauth_seconds))}s unverified timeout ({base_reason})"
                     if track.unauth_since is None:
                         track.unauth_since = now
+                    if prev_st != "unauthorized":
+                        self.last_events.append(
+                            f"turned red because id={track.track_id} {track.debug_reject_reason}"
+                        )
+                    if track.consecutive_clear_stranger >= 5 and (track.appearance_sig or dapp) is not None:
+                        self._recent_stranger_apps.append((now, track.appearance_sig or dapp))
                 else:
                     track.status = "verifying"
+                    track.auth_method = "face"
                     track.person_id = None
                     track.person_name = None
                     track.debug_reject_reason = base_reason
@@ -1616,38 +2363,99 @@ class PersonTracker:
 
             active_tracks.append(track)
 
-        # Neighbor safety rule: never show a registered name on a track with no own good face > 20s
-        # while another unlocked track beside it currently has a good unknown face.
-        for track in active_tracks:
-            if not (track.locked and track.status == "authorized"):
+        # Enforce strict 1-to-1 uniqueness: a name is attached to at most one track at a time.
+        by_pid: dict[str, list[PersonTrack]] = {}
+        for t in active_tracks:
+            if t.status == "authorized" and t.person_id is not None:
+                by_pid.setdefault(t.person_id, []).append(t)
+        for pid, dup_tracks in by_pid.items():
+            if len(dup_tracks) <= 1:
                 continue
-            no_own_secs = now - (track.last_good_own_face_time or track.last_auth_time or now)
-            if no_own_secs <= 20.0:
-                continue
-            tcx = (track.bbox[0] + track.bbox[2]) * 0.5
-            tcy = (track.bbox[1] + track.bbox[3]) * 0.5
-            tbw = max(40.0, float(track.bbox[2] - track.bbox[0]))
-            for other in active_tracks:
-                if other.track_id == track.track_id or other.locked:
-                    continue
-                has_good_unknown_face = (
-                    other.face_box is not None
-                    and other.face_quality_ok
-                    and other.face_width >= 60.0
-                    and other.person_id is None
+            dup_tracks.sort(
+                key=lambda t: (
+                    1 if t.face_status == "matched" else 0,
+                    float(t.face_score) if t.face_status == "matched" else 0.0,
+                    1 if t.locked else 0,
+                    float(t.last_good_own_face_time),
+                    float(t.last_auth_time),
+                    -t.track_id,
+                ),
+                reverse=True,
+            )
+            winner_t = dup_tracks[0]
+            for extra_t in dup_tracks[1:]:
+                self._drop_lock(
+                    extra_t,
+                    f"duplicate identity {extra_t.person_name} active on track {winner_t.track_id}",
+                    now,
                 )
-                if not has_good_unknown_face:
-                    continue
-                ocx = (other.bbox[0] + other.bbox[2]) * 0.5
-                ocy = (other.bbox[1] + other.bbox[3]) * 0.5
-                obw = max(40.0, float(other.bbox[2] - other.bbox[0]))
-                neighbor_dist = math.hypot(tcx - ocx, tcy - ocy)
-                if neighbor_dist <= 2.5 * max(tbw, obw):
-                    self._drop_lock(
-                        track,
-                        f"no own good face for {no_own_secs:.1f}s beside unlocked unknown track {other.track_id}",
-                        now,
+
+        # Appearance Memory Continuation Pass (only for tracks lost past relink window and newly created)
+        taken_pids: set[str] = {
+            t.person_id
+            for t in active_tracks
+            if t.locked and t.status == "authorized" and t.person_id is not None
+        }
+        app_candidates: list[tuple[int, float, PersonTrack, str, str, float]] = []
+        for track in active_tracks:
+            if track.locked:
+                continue
+            has_usable_face, _, raw_pid, _ = track_face_info.get(track.track_id, (False, False, None, None))
+            if has_usable_face and raw_pid != track.person_id:
+                if not track.appearance_auth:
+                    track.appearance_hits = 0
+                continue
+
+            best_pid, best_name, best_sim, second_sim, app_reason = self._match_appearance(
+                track,
+                track.appearance_sig,
+                active_tracks,
+                now,
+                taken_pids=taken_pids,
+            )
+            if best_pid is not None and best_name is not None:
+                is_continuing = 1 if (track.appearance_auth and track.person_id == best_pid) else 0
+                app_candidates.append((is_continuing, best_sim, track, best_pid, best_name, second_sim))
+            else:
+                track.appearance_hits = 0
+                if track.appearance_auth:
+                    track.appearance_miss_hits += 1
+                    if (
+                        track.debug_reject_reason == "turned away -> evaluating appearance"
+                        or "no appearance" in app_reason
+                        or "empty" in app_reason
+                        or "ambiguous" in app_reason
+                        or "already" in app_reason
+                        or track.appearance_miss_hits >= 2
+                    ):
+                        self._drop_lock(track, f"appearance lost ({app_reason})", now)
+
+        app_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for is_continuing, best_sim, track, best_pid, best_name, second_sim in app_candidates:
+            if best_pid in taken_pids:
+                track.appearance_hits = 0
+                if track.appearance_auth:
+                    self._drop_lock(track, f"identity {best_name} already assigned to another track", now)
+                continue
+            track.appearance_hits += 1
+            track.appearance_miss_hits = 0
+            if track.appearance_hits >= 2 or is_continuing:
+                taken_pids.add(best_pid)
+                if not is_continuing or track.debug_reject_reason == "turned away -> evaluating appearance":
+                    self.last_events.append(
+                        f"identified by appearance: track_id={track.track_id} name={best_name} sim={best_sim:.3f}"
                     )
-                    break
+                track.status = "authorized"
+                track.appearance_auth = True
+                track.auth_method = "appearance"
+                track.person_id = best_pid
+                track.person_name = best_name
+                track.appearance_score = best_sim
+                track.face_status = "appearance"
+                track.debug_best_name = f"{best_name} ~"
+                track.debug_reject_reason = f"identified by appearance (sim={best_sim:.2f}, 2nd={second_sim:.2f})"
+                track.last_auth_time = now
+                track.unauth_since = None
+                track.unverified_since = None
 
         return active_tracks

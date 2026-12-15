@@ -208,6 +208,9 @@
               </div>
 
               <div class="video-corner corner-br">
+                <button id="manualConfirmBtn" class="overlay-confirm-btn hidden" type="button" title="Confirm unauthorized person manually">
+                  Confirm Person
+                </button>
                 <button id="quickRegisterBtn" class="overlay-action-btn" type="button">
                   + Register Face
                 </button>
@@ -389,6 +392,17 @@
                 </label>
               </div>
 
+              <div class="setting-row">
+                <div>
+                  <div class="setting-name">Debug Identity Log</div>
+                  <div class="setting-hint">Log 1/sec identity state, face loss, lock retention, relink, and appearance match events</div>
+                </div>
+                <label class="switch">
+                  <input id="debugIdentityLogToggle" type="checkbox" />
+                  <span class="slider-switch"></span>
+                </label>
+              </div>
+
               <div class="field-group">
                 <label for="zonePolygonInput">Detection Zone Polygon (JSON, empty = whole frame)</label>
                 <div class="field-row-split">
@@ -423,6 +437,14 @@
                   <input id="settingsSoundToggle" type="checkbox" />
                   <span class="slider-switch"></span>
                 </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-name">Unverified Delay (UNVERIFIED_TO_UNAUTH_SECONDS)</div>
+                  <div class="setting-hint">Keep no-face person unverified (no box/alert) before turning UNAUTHORIZED (default 10s)</div>
+                </div>
+                <input id="unverifiedDelayInput" class="input input-sm mono" type="number" min="3" max="120" step="1" value="10" />
               </div>
 
               <div class="setting-row">
@@ -752,6 +774,38 @@
       </div>
       <div class="lightbox-body">
         <img id="lightboxImg" src="" alt="Alert snapshot preview" />
+      </div>
+    </div>
+  </div>
+
+  <!-- Manual Confirm Track Modal -->
+  <div id="manualConfirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="manualConfirmTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <h3 id="manualConfirmTitle">Manual Confirm Person</h3>
+          <p id="manualConfirmSub" class="modal-sub">Lock identity for this track (session only, shows M)</p>
+        </div>
+        <button id="closeManualConfirmBtn" class="icon-btn" type="button" aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="field-group">
+          <label for="manualTrackSelect">Unauthorized Track</label>
+          <select id="manualTrackSelect" class="input"></select>
+        </div>
+        <div class="field-group" style="margin-top: 12px;">
+          <label for="manualPersonSelect">Registered Person</label>
+          <select id="manualPersonSelect" class="input"></select>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="cancelManualConfirmBtn" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="submitManualConfirmBtn" class="btn btn-primary" type="button">Confirm Person</button>
       </div>
     </div>
   </div>

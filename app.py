@@ -84,7 +84,9 @@ class ThresholdsRequest(BaseModel):
     face_match_threshold: float | None = None
     debug_recognition: bool | None = None
     debug_overlay: bool | None = None
+    debug_identity_log: bool | None = None
     alert_repeat_seconds: float | None = None
+    unverified_to_unauth_seconds: float | None = None
 
 
 class TelegramSettingsRequest(BaseModel):
@@ -111,6 +113,10 @@ class RegisterFaceRequest(BaseModel):
 class RegisterStartRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     use_full_frame: bool | None = None
+
+
+class ManualConfirmRequest(BaseModel):
+    person_id: str = Field(..., min_length=1, max_length=120)
 
 
 class RegisterPreviewConfigRequest(BaseModel):
@@ -170,7 +176,9 @@ def update_thresholds(payload: ThresholdsRequest) -> dict[str, Any]:
         face_match=payload.face_match_threshold,
         debug_recognition=payload.debug_recognition,
         debug_overlay=payload.debug_overlay,
+        debug_identity_log=payload.debug_identity_log,
         alert_repeat_seconds=payload.alert_repeat_seconds,
+        unverified_to_unauth_seconds=payload.unverified_to_unauth_seconds,
     )
     return {
         "ok": True,
@@ -178,7 +186,9 @@ def update_thresholds(payload: ThresholdsRequest) -> dict[str, Any]:
         "face_match_threshold": pipeline.face_match_threshold,
         "debug_recognition": pipeline.debug_recognition,
         "debug_overlay": pipeline.debug_overlay,
+        "debug_identity_log": pipeline.debug_identity_log,
         "alert_repeat_seconds": int(round(pipeline.alert_repeat_seconds)),
+        "unverified_to_unauth_seconds": int(round(pipeline.unverified_to_unauth_seconds)),
     }
 
 
@@ -445,6 +455,16 @@ def list_events(filter: str = "unauthorized") -> dict[str, Any]:
 def clear_events() -> dict[str, Any]:
     pipeline.clear_events()
     return {"ok": True}
+
+
+@app.post("/api/tracks/{track_id}/manual_confirm")
+def manual_confirm_track(track_id: int, payload: ManualConfirmRequest) -> dict[str, Any]:
+    try:
+        return pipeline.manual_confirm_track(track_id=track_id, person_id=payload.person_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 def _open_browser_later(url: str) -> None:

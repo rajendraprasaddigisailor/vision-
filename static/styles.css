@@ -616,6 +616,21 @@ body.light-theme .tg-paused-banner {
 }
 .overlay-action-btn:hover { background: #1d4ed8; }
 
+.overlay-confirm-btn {
+  background: rgba(16, 185, 129, 0.92);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 10px;
+  padding: 7px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+  transition: background-color 0.15s;
+}
+.overlay-confirm-btn:hover { background: #059669; }
+#liveStream.can-confirm { cursor: pointer; }
+
 /* KPI Grid */
 .kpi-grid {
   display: grid;

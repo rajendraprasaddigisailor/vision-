@@ -24,6 +24,7 @@ from dotenv import load_dotenv
 from detector import (
     DEFAULT_MATCH_MARGIN,
     DEFAULT_MATCH_THRESHOLD,
+    DEFAULT_UNVERIFIED_TO_UNAUTH_SECONDS,
     DEFAULT_VOTE_REQUIRED,
     DEFAULT_VOTE_WINDOW,
     FaceEngine,
@@ -446,8 +447,10 @@ class CameraPipeline:
         self._telegram_enabled = True
         self.debug_recognition = False
         self.debug_overlay = False
+        self.debug_identity_log = False
         self._last_face_eval_ts = 0.0
         self._last_face_owners: list[tuple[tuple[float, float], int]] = []
+        self._last_face_visible: dict[int, bool] = {}
         try:
             self.alert_repeat_seconds = max(
                 5.0,
@@ -455,15 +458,23 @@ class CameraPipeline:
             )
         except (TypeError, ValueError):
             self.alert_repeat_seconds = 60.0
+        try:
+            self.unverified_to_unauth_seconds = max(
+                3.0,
+                min(120.0, float(os.environ.get("UNVERIFIED_TO_UNAUTH_SECONDS", str(DEFAULT_UNVERIFIED_TO_UNAUTH_SECONDS)) or DEFAULT_UNVERIFIED_TO_UNAUTH_SECONDS)),
+            )
+        except (TypeError, ValueError):
+            self.unverified_to_unauth_seconds = DEFAULT_UNVERIFIED_TO_UNAUTH_SECONDS
 
         self._load_settings()
 
         self._tracker = PersonTracker(
             auth_grace_seconds=60.0,
-            max_track_age=8.0,
-            relink_max_seconds=20.0,
+            max_track_age=10.0,
+            relink_max_seconds=60.0,
             vote_required=DEFAULT_VOTE_REQUIRED,
             vote_window=DEFAULT_VOTE_WINDOW,
+            unverified_to_unauth_seconds=self.unverified_to_unauth_seconds,
         )
         self._last_debug_log_ts = 0.0
         self._last_debug_state: dict[int, tuple[str, str | None]] = {}
@@ -523,6 +534,10 @@ class CameraPipeline:
 
         self._capture_thread: threading.Thread | None = None
         self._inference_thread: threading.Thread | None = None
+        self._face_zoom_thread: threading.Thread | None = None
+        self._bg_face_lock = threading.Lock()
+        self._bg_face_results: dict[int, dict[str, Any]] = {}
+        self._bg_track_last_ts: dict[int, float] = {}
 
         self._reg_lock = threading.RLock()
         self._reg_session_seq = 0
@@ -579,6 +594,9 @@ class CameraPipeline:
             if self._inference_thread is None or not self._inference_thread.is_alive():
                 self._inference_thread = threading.Thread(target=self._inference_loop, daemon=True, name="AIPipeline")
                 self._inference_thread.start()
+            if self._face_zoom_thread is None or not self._face_zoom_thread.is_alive():
+                self._face_zoom_thread = threading.Thread(target=self._face_zoom_loop, daemon=True, name="FaceZoomWorker")
+                self._face_zoom_thread.start()
 
     def stop(self) -> None:
         with self._lifecycle_lock:
@@ -604,6 +622,9 @@ class CameraPipeline:
         with self._frame_lock:
             self._latest_frame = None
             self._latest_frame_id += 1
+        with self._bg_face_lock:
+            self._bg_face_results.clear()
+            self._bg_track_last_ts.clear()
         self._tracker.reset()
         self._reconnect_event.set()
         logger.info("Stream source updated to %s (attempting connection)", masked)
@@ -662,8 +683,12 @@ class CameraPipeline:
                     self.debug_recognition = bool(data["debug_recognition"])
                 if "debug_overlay" in data and data["debug_overlay"] is not None:
                     self.debug_overlay = bool(data["debug_overlay"])
+                if "debug_identity_log" in data and data["debug_identity_log"] is not None:
+                    self.debug_identity_log = bool(data["debug_identity_log"])
                 if "alert_repeat_seconds" in data and data["alert_repeat_seconds"] is not None:
                     self.alert_repeat_seconds = max(5.0, min(3600.0, float(data["alert_repeat_seconds"])))
+                if "unverified_to_unauth_seconds" in data and data["unverified_to_unauth_seconds"] is not None:
+                    self.unverified_to_unauth_seconds = max(3.0, min(120.0, float(data["unverified_to_unauth_seconds"])))
                 if "register_zone" in data:
                     try:
                         self.register_zone = normalize_register_zone(data.get("register_zone"))
@@ -688,7 +713,9 @@ class CameraPipeline:
                 "telegram_enabled": self._telegram_enabled,
                 "debug_recognition": self.debug_recognition,
                 "debug_overlay": self.debug_overlay,
+                "debug_identity_log": self.debug_identity_log,
                 "alert_repeat_seconds": int(round(self.alert_repeat_seconds)),
+                "unverified_to_unauth_seconds": int(round(self.unverified_to_unauth_seconds)),
                 "register_zone": self.register_zone,
             }
             if self.telegram_notifier is not None:
@@ -713,7 +740,9 @@ class CameraPipeline:
         face_match: float | None = None,
         debug_recognition: bool | None = None,
         debug_overlay: bool | None = None,
+        debug_identity_log: bool | None = None,
         alert_repeat_seconds: float | None = None,
+        unverified_to_unauth_seconds: float | None = None,
     ) -> None:
         with self._settings_lock:
             if person_conf is not None:
@@ -724,8 +753,14 @@ class CameraPipeline:
                 self.debug_recognition = bool(debug_recognition)
             if debug_overlay is not None:
                 self.debug_overlay = bool(debug_overlay)
+            if debug_identity_log is not None:
+                self.debug_identity_log = bool(debug_identity_log)
             if alert_repeat_seconds is not None:
                 self.alert_repeat_seconds = max(5.0, min(3600.0, float(alert_repeat_seconds)))
+            if unverified_to_unauth_seconds is not None:
+                self.unverified_to_unauth_seconds = max(3.0, min(120.0, float(unverified_to_unauth_seconds)))
+                if hasattr(self, "_tracker") and self._tracker is not None:
+                    self._tracker.unverified_to_unauth_seconds = float(self.unverified_to_unauth_seconds)
             self._save_settings()
         with self._jpeg_cache_lock:
             self._jpeg_cache_key = None
@@ -1014,7 +1049,7 @@ class CameraPipeline:
         person_dets: list[dict[str, Any]],
         faces: list[dict[str, Any]],
     ) -> list[dict[str, Any] | None]:
-        """Assign each detected face 1-to-1 globally (Hungarian) to nearest head center strictly inside box."""
+        """Assign each detected face 1-to-1 globally (Hungarian) inside the full person box."""
         assigned: list[dict[str, Any] | None] = [None] * len(person_dets)
         if not person_dets or not faces:
             return assigned
@@ -1025,18 +1060,20 @@ class CameraPipeline:
             x1, y1, x2, y2 = det["bbox"]
             pw = max(1.0, float(x2 - x1))
             ph = max(1.0, float(y2 - y1))
-            head_y_max = y1 + ph * 0.45
-            head_x = (x1 + x2) * 0.5
-            head_y = y1 + ph * 0.18
+            is_wide_or_lying = pw >= ph * 0.85
+            ref_x = (x1 + x2) * 0.5
+            ref_y = (y1 + y2) * 0.5 if is_wide_or_lying else (y1 + ph * 0.22)
 
             for f_idx, face in enumerate(faces):
                 fx1, fy1, fx2, fy2 = face["face_box"]
                 fcx = (fx1 + fx2) * 0.5
                 fcy = (fy1 + fy2) * 0.5
-                if not (x1 <= fcx <= x2 and y1 <= fcy <= head_y_max):
+                # Accept any face center inside the full person box (supports lying, bending, crouching)
+                if not (x1 <= fcx <= x2 and y1 <= fcy <= y2):
                     continue
-                norm_dist = math.hypot((fcx - head_x) / pw, (fcy - head_y) / ph)
-                cost_mat[p_idx, f_idx] = norm_dist
+                norm_dist = math.hypot((fcx - ref_x) / pw, (fcy - ref_y) / ph)
+                lower_penalty = 0.25 if (not is_wide_or_lying and fcy > (y1 + ph * 0.52)) else 0.0
+                cost_mat[p_idx, f_idx] = norm_dist + lower_penalty
 
         for p_idx, f_idx in _hungarian_match(cost_mat, invalid_cost=1e5, dummy_cost=10.0):
             assigned[p_idx] = faces[f_idx]
@@ -1094,6 +1131,10 @@ class CameraPipeline:
             face_assignments = [None] * len(person_dets)
 
         enriched: list[dict[str, Any]] = []
+        with self._bg_face_lock:
+            bg_snap = {tid: res for tid, res in self._bg_face_results.items() if (now - float(res.get("ts", 0.0))) <= 2.5}
+
+        consumed_bg_tids: list[int] = []
         for det, assigned_face in zip(person_dets, face_assignments):
             matched_pid = None
             matched_name = None
@@ -1106,6 +1147,9 @@ class CameraPipeline:
             blur_var = 0.0
             reject_reason = "no face"
             quality_ok = False
+            rot_angle = 0
+            aligned_crop = None
+            eval_used = bool(face_due)
             req_thresh = self.face_match_threshold
 
             if face_due and assigned_face is not None:
@@ -1115,6 +1159,8 @@ class CameraPipeline:
                 blur_var = float(assigned_face.get("blur_var", 0.0))
                 quality_ok = bool(assigned_face.get("quality_ok", False))
                 reject_reason = str(assigned_face.get("reject_reason", ""))
+                rot_angle = int(assigned_face.get("rotation_angle", 0))
+                aligned_crop = assigned_face.get("aligned_crop")
                 if quality_ok and assigned_face.get("embedding") is not None:
                     res = self.registry.match_embedding_detailed(
                         assigned_face["embedding"],
@@ -1128,12 +1174,42 @@ class CameraPipeline:
                     second_sim = res["second_score"]
                     req_thresh = res["effective_threshold"]
                     reject_reason = str(res.get("reject_reason") or "")
+            elif bg_snap and prev_tracks:
+                # Merge cached background zoom/rotation face analysis when foreground missed it
+                best_prev_tid = None
+                best_overlap = 0.0
+                for pt in prev_tracks:
+                    if pt.track_id not in bg_snap:
+                        continue
+                    ov = _iou(det["bbox"], pt.bbox)
+                    if ov > best_overlap:
+                        best_overlap = ov
+                        best_prev_tid = pt.track_id
+                if best_prev_tid is not None and best_overlap >= 0.15:
+                    bg = bg_snap[best_prev_tid]
+                    consumed_bg_tids.append(best_prev_tid)
+                    eval_used = True
+                    assigned_face = bg
+                    best_face_box = bg.get("face_box")
+                    face_width = float(bg.get("face_width", 0.0))
+                    face_det_score = float(bg.get("face_det_score", 0.0))
+                    blur_var = float(bg.get("blur_var", 0.0))
+                    quality_ok = bool(bg.get("quality_ok", False))
+                    reject_reason = str(bg.get("reject_reason", "no face"))
+                    rot_angle = int(bg.get("rotation_angle", 0))
+                    aligned_crop = bg.get("aligned_crop")
+                    matched_pid = bg.get("matched_person_id")
+                    matched_name = bg.get("matched_person_name")
+                    cand_name = str(bg.get("candidate_name") or "")
+                    best_sim = float(bg.get("face_score", 0.0))
+                    second_sim = float(bg.get("second_score", 0.0))
+                    req_thresh = float(bg.get("required_threshold", self.face_match_threshold))
 
             enriched.append(
                 {
                     "bbox": det["bbox"],
                     "score": det["score"],
-                    "face_eval_performed": bool(face_due),
+                    "face_eval_performed": eval_used,
                     "matched_person_id": matched_pid,
                     "matched_person_name": matched_name,
                     "candidate_name": cand_name,
@@ -1146,10 +1222,18 @@ class CameraPipeline:
                     "reject_reason": reject_reason,
                     "required_threshold": req_thresh,
                     "face_box": best_face_box,
+                    "rotation_angle": rot_angle,
+                    "aligned_crop": aligned_crop,
                 }
             )
 
-        self._tracker.max_track_age = max(8.0, 4.0 * max(0.0, self._ai_latency_ms / 1000.0))
+        if consumed_bg_tids:
+            with self._bg_face_lock:
+                for ctid in consumed_bg_tids:
+                    self._bg_face_results.pop(ctid, None)
+
+        self._tracker.max_track_age = max(10.0, 4.0 * max(0.0, self._ai_latency_ms / 1000.0))
+        self._tracker.unverified_to_unauth_seconds = float(self.unverified_to_unauth_seconds)
         return self._tracker.update(
             enriched,
             registry_version=reg_ver,
@@ -1158,14 +1242,108 @@ class CameraPipeline:
             frame_bgr=frame,
         )
 
+    def _face_zoom_loop(self) -> None:
+        """Background worker running multi-angle zoom (0/90/180/270/45/315 deg, >=160px) 1x/sec per unlocked track."""
+        while self._running:
+            time.sleep(0.12)
+            with self._frame_lock:
+                frame = self._latest_frame
+            if frame is None:
+                continue
+            with self._state_lock:
+                unlocked = [t for t in self._tracks if not t.locked]
+                active_ids = {t.track_id for t in self._tracks}
+            if not unlocked:
+                continue
+
+            now = time.monotonic()
+            with self._bg_face_lock:
+                for stale_tid in [tid for tid in self._bg_track_last_ts if tid not in active_ids]:
+                    self._bg_track_last_ts.pop(stale_tid, None)
+                    self._bg_face_results.pop(stale_tid, None)
+
+            due_tracks = []
+            for t in unlocked:
+                last_run = self._bg_track_last_ts.get(t.track_id, 0.0)
+                if (now - last_run) >= 1.0:
+                    due_tracks.append((t.track_id, list(t.bbox)))
+                    self._bg_track_last_ts[t.track_id] = now
+
+            for tid, bbox in due_tracks:
+                if not self._running:
+                    break
+                hit = self.face_engine.detect_face_zoom_and_rotate(
+                    frame,
+                    bbox,
+                    min_target_face_px=160,
+                    angles=(0, 90, 180, 270, 45, 315),
+                )
+                if hit is None:
+                    continue
+                matched_pid = None
+                matched_name = None
+                cand_name = ""
+                best_sim = 0.0
+                second_sim = 0.0
+                req_thresh = self.face_match_threshold
+                reject_reason = str(hit.get("reject_reason") or "")
+                if hit.get("quality_ok") and hit.get("embedding") is not None:
+                    res = self.registry.match_embedding_detailed(
+                        hit["embedding"],
+                        threshold=self.face_match_threshold,
+                        margin=self.face_match_margin,
+                    )
+                    matched_pid = res["person_id"]
+                    matched_name = res["person_name"]
+                    cand_name = str(res.get("candidate_name") or "")
+                    best_sim = float(res["best_score"])
+                    second_sim = float(res["second_score"])
+                    req_thresh = float(res["effective_threshold"])
+                    reject_reason = str(res.get("reject_reason") or "")
+
+                with self._bg_face_lock:
+                    self._bg_face_results[tid] = {
+                        "ts": time.monotonic(),
+                        "face_box": hit.get("face_box"),
+                        "face_width": float(hit.get("face_width", 0.0)),
+                        "face_det_score": float(hit.get("det_score", 0.0)),
+                        "blur_var": float(hit.get("blur_var", 0.0)),
+                        "quality_ok": bool(hit.get("quality_ok", False)),
+                        "reject_reason": reject_reason,
+                        "matched_person_id": matched_pid,
+                        "matched_person_name": matched_name,
+                        "candidate_name": cand_name,
+                        "face_score": best_sim,
+                        "second_score": second_sim,
+                        "required_threshold": req_thresh,
+                        "rotation_angle": int(hit.get("rotation_angle", 0)),
+                        "aligned_crop": hit.get("aligned_crop"),
+                    }
+
+    def manual_confirm_track(self, track_id: int, person_id: str) -> dict[str, Any]:
+        """Operator session override: bind a registered person onto a live track with 'M' badge."""
+        persons = {p["id"]: p for p in self.registry.list_persons()}
+        person = persons.get(person_id)
+        if person is None:
+            raise ValueError("Selected registered person not found.")
+        pname = str(person["name"])
+        with self._state_lock:
+            track = self._tracker.manual_confirm(track_id, person_id, pname, now=time.monotonic())
+            if track is None:
+                raise LookupError(f"Track #{track_id} is no longer active.")
+            self._tracks_version += 1
+        logger.info("manually confirmed by operator: track_id=%d name=%s", track_id, pname)
+        return {"ok": True, "track_id": track_id, "person_id": person_id, "person_name": pname}
+
     def _emit_recognition_debug(self, tracks: list[PersonTrack], now: float) -> None:
-        if not (self.debug_recognition or self.debug_overlay):
+        if not (self.debug_recognition or self.debug_overlay or self.debug_identity_log):
             self._last_debug_state.clear()
             self._last_face_owners = []
+            self._last_face_visible.clear()
             return
 
         for ev_msg in self._tracker.last_events:
-            logger.info("[DEBUG_RECOG] event=%s", ev_msg)
+            logger.info("[DEBUG_IDENTITY] event=%s", ev_msg)
 
         new_owners: list[tuple[tuple[float, float], int]] = []
         for t in tracks:
@@ -1176,7 +1354,7 @@ class CameraPipeline:
                 for (pfcx, pfcy), prev_tid in self._last_face_owners:
                     if prev_tid != t.track_id and math.hypot(fcx - pfcx, fcy - pfcy) <= max(45.0, t.face_width * 0.8):
                         logger.warning(
-                            "[DEBUG_RECOG] face for track %d changed owner (prev_track=%d -> track=%d at fc=(%.0f, %.0f))",
+                            "[DEBUG_IDENTITY] face for track %d changed owner (prev_track=%d -> track=%d at fc=(%.0f, %.0f))",
                             t.track_id,
                             prev_tid,
                             t.track_id,
@@ -1189,16 +1367,55 @@ class CameraPipeline:
         active_ids = {t.track_id for t in tracks}
         for stale_tid in [tid for tid in self._last_debug_state if tid not in active_ids]:
             self._last_debug_state.pop(stale_tid, None)
+            self._last_face_visible.pop(stale_tid, None)
 
         periodic_due = (now - self._last_debug_log_ts) >= 1.0
         if periodic_due:
             self._last_debug_log_ts = now
 
         for t in tracks:
+            face_vis = t.face_box is not None
+            prev_vis = self._last_face_visible.get(t.track_id)
+            if prev_vis is True and not face_vis:
+                logger.info(
+                    "[DEBUG_IDENTITY] face lost (track_id=%d, status=%s, name=%s)",
+                    t.track_id,
+                    t.status,
+                    t.person_name or "-",
+                )
+            self._last_face_visible[t.track_id] = face_vis
+
             curr_state = (t.status, t.person_name)
             prev_state = self._last_debug_state.get(t.track_id)
-            changed = prev_state is not None and prev_state != curr_state
+            changed = prev_state != curr_state
             self._last_debug_state[t.track_id] = curr_state
+
+            if changed:
+                if t.status == "authorized" and t.person_name:
+                    method = getattr(t, "auth_method", "face")
+                    if method == "appearance":
+                        logger.info(
+                            "[DEBUG_IDENTITY] identified by appearance as %s (track_id=%d, sim=%.3f)",
+                            t.person_name,
+                            t.track_id,
+                            getattr(t, "appearance_score", 0.0),
+                        )
+                    else:
+                        logger.info(
+                            "[DEBUG_IDENTITY] recognized as %s by face (track_id=%d, score=%.3f, face_w=%.1f)",
+                            t.person_name,
+                            t.track_id,
+                            t.face_score,
+                            t.debug_face_width,
+                        )
+                elif prev_state is not None and prev_state[0] == "authorized" and t.status != "authorized":
+                    logger.info(
+                        "[DEBUG_IDENTITY] identity lost on track_id=%d (%s -> %s, reason=%s)",
+                        t.track_id,
+                        prev_state[1] or prev_state[0],
+                        t.status,
+                        t.debug_reject_reason or "-",
+                    )
 
             if not (periodic_due or changed):
                 continue
@@ -1210,23 +1427,30 @@ class CameraPipeline:
             )
             disp_name = t.person_name or ("Verifying" if t.status == "verifying" else "UNAUTHORIZED")
             best_name = t.debug_best_name or "-"
-            change_tag = f" [CHANGE {prev_state[0]}({prev_state[1]})->{curr_state[0]}({curr_state[1]})]" if changed else ""
+            lock_note = ""
+            if t.locked and t.status == "authorized" and not face_vis:
+                lock_note = f" | name kept by lock ({t.debug_reject_reason})"
+            elif t.locked and t.status == "authorized" and t.face_status == "tracked":
+                lock_note = f" | name kept by lock ({t.debug_reject_reason})"
             logger.info(
-                "[DEBUG_RECOG] track_id=%d det_idx=%d box=%s face_center=%s status=%s name=%s "
-                "best_name=%s best_score=%.3f second_score=%.3f width_px=%.1f hsv=%.2f reason=%s%s",
+                "[DEBUG_IDENTITY] id=%d track_id=%d status=%s locked_name=%s name=%s face_found=%s face_visible=%s "
+                "face_width=%.1f rot=%ddeg best_name=%s best_score=%.3f second_score=%.3f box=%s face_center=%s reason=%s%s",
                 t.track_id,
-                t.matched_det_idx,
-                t.bbox,
-                fc_str,
+                t.track_id,
                 t.status,
+                t.person_name if (t.locked and t.person_name) else "-",
                 disp_name,
+                "yes" if face_vis else "no",
+                "yes" if face_vis else "no",
+                t.debug_face_width,
+                int(getattr(t, "face_rot_angle", 0)),
                 best_name,
                 t.face_score,
                 t.second_score,
-                t.debug_face_width,
-                t.last_hsv_dist,
+                t.bbox,
+                fc_str,
                 t.debug_reject_reason or "-",
-                change_tag,
+                lock_note,
             )
 
     def _inference_loop(self) -> None:
@@ -1278,6 +1502,21 @@ class CameraPipeline:
             )
             time.sleep(0.005)
 
+    @staticmethod
+    def _track_visual_style(track: PersonTrack) -> tuple[str, tuple[int, int, int]] | None:
+        if track.status == "authorized":
+            method = getattr(track, "auth_method", "face")
+            if method == "appearance":
+                label = f"{track.person_name} ~" if track.person_name else "Authorized ~"
+                return label, (165, 210, 45)
+            if method == "manual":
+                label = f"{track.person_name} M" if track.person_name else "Authorized M"
+                return label, (110, 205, 50)
+            return str(track.person_name or "Authorized"), (129, 185, 16)
+        if track.status == "unauthorized":
+            return "UNAUTHORIZED", (68, 68, 239)
+        return None
+
     def _encode_alert_frame(self, frame_bgr: np.ndarray, tracks: list[PersonTrack]) -> bytes:
         fh, fw = frame_bgr.shape[:2]
         max_w = 960
@@ -1289,15 +1528,11 @@ class CameraPipeline:
             disp = frame_bgr.copy()
 
         for track in tracks:
-            if track.status == "authorized":
-                color = (129, 185, 16)
-                label = str(track.person_name or "Authorized")
-            elif track.status == "unauthorized":
-                color = (68, 68, 239)
-                label = "UNAUTHORIZED"
-            else:
+            vis = self._track_visual_style(track)
+            if vis is None:
                 # Do not draw any box, corner marks, or label for verifying / unverified tracks.
                 continue
+            label, color = vis
             x1 = int(round(track.bbox[0] * scale))
             y1 = int(round(track.bbox[1] * scale))
             x2 = int(round(track.bbox[2] * scale))
@@ -1606,25 +1841,45 @@ class CameraPipeline:
                 self._save_events_disk()
 
     def get_status(self) -> dict[str, Any]:
+        with self._frame_lock:
+            fw, fh = self._frame_size
+        inv_w = 1.0 / float(max(1, fw))
+        inv_h = 1.0 / float(max(1, fh))
         with self._state_lock:
-            tracks_snapshot = [
-                {
-                    "track_id": t.track_id,
-                    "status": t.status,
-                    "name": (
-                        t.person_name
-                        if t.status == "authorized"
-                        else ("Verifying" if t.status == "verifying" else "Unauthorized")
-                    ),
-                    "det_score": round(t.det_score, 2),
-                    "face_score": round(t.face_score, 3),
-                    "second_score": round(t.second_score, 3),
-                    "face_status": t.face_status,
-                }
-                for t in self._tracks
-            ]
+            tracks_snapshot = []
+            for t in self._tracks:
+                method = getattr(t, "auth_method", "face")
+                if t.status == "authorized":
+                    if method == "appearance":
+                        disp_name = f"{t.person_name} ~"
+                    elif method == "manual":
+                        disp_name = f"{t.person_name} M"
+                    else:
+                        disp_name = t.person_name
+                else:
+                    disp_name = "Verifying" if t.status == "verifying" else "Unauthorized"
+                tracks_snapshot.append(
+                    {
+                        "track_id": t.track_id,
+                        "status": t.status,
+                        "name": disp_name,
+                        "auth_method": method,
+                        "det_score": round(t.det_score, 2),
+                        "face_score": round(t.face_score, 3),
+                        "second_score": round(t.second_score, 3),
+                        "face_status": t.face_status,
+                        "rot_angle": int(getattr(t, "face_rot_angle", 0)),
+                        "bbox_norm": [
+                            round(t.bbox[0] * inv_w, 4),
+                            round(t.bbox[1] * inv_h, 4),
+                            round(t.bbox[2] * inv_w, 4),
+                            round(t.bbox[3] * inv_h, 4),
+                        ] if fw > 0 and fh > 0 else [0.0, 0.0, 0.0, 0.0],
+                    }
+                )
             auth_count = sum(1 for t in self._tracks if t.status == "authorized")
             unauth_count = sum(1 for t in self._tracks if t.status == "unauthorized")
+            verifying_count = sum(1 for t in self._tracks if t.status == "verifying")
             return {
                 "source": self.source,
                 "masked_source": mask_rtsp_url(self.source),
@@ -1641,10 +1896,13 @@ class CameraPipeline:
                 "face_match_margin": self.face_match_margin,
                 "debug_recognition": self.debug_recognition,
                 "debug_overlay": self.debug_overlay,
+                "debug_identity_log": self.debug_identity_log,
                 "alert_repeat_seconds": int(round(self.alert_repeat_seconds)),
+                "unverified_to_unauth_seconds": int(round(self.unverified_to_unauth_seconds)),
                 "total_persons": len(self._tracks),
                 "authorized_count": auth_count,
                 "unauthorized_count": unauth_count,
+                "verifying_count": verifying_count,
                 "tracks": tracks_snapshot,
                 "registered_count": len(self.registry.persons),
                 "zone_polygon": self.zone_raw,
@@ -1754,14 +2012,9 @@ class CameraPipeline:
                 x2 = int(round(track.bbox[2] * scale))
                 y2 = int(round(track.bbox[3] * scale))
 
-                if track.status == "authorized":
-                    color = (129, 185, 16)  # Emerald green (BGR)
-                    label = str(track.person_name or "Authorized")
-                    _draw_corner_box(disp, x1, y1, x2, y2, color, thickness=2)
-                    _draw_label_pill(disp, x1, y1, label, color)
-                elif track.status == "unauthorized":
-                    color = (68, 68, 239)  # Crimson red (BGR)
-                    label = "UNAUTHORIZED"
+                vis = self._track_visual_style(track)
+                if vis is not None:
+                    label, color = vis
                     _draw_corner_box(disp, x1, y1, x2, y2, color, thickness=2)
                     _draw_label_pill(disp, x1, y1, label, color)
                 elif self.debug_overlay:
@@ -1773,7 +2026,7 @@ class CameraPipeline:
                     cand = track.debug_best_name or track.person_name or "-"
                     dbg_txt = (
                         f"ID:{track.track_id} {cand} s1:{track.face_score:.2f} "
-                        f"s2:{track.second_score:.2f} fw:{int(round(track.debug_face_width))}px"
+                        f"s2:{track.second_score:.2f} fw:{int(round(track.debug_face_width))}px rot:{int(getattr(track, 'face_rot_angle', 0))}deg"
                     )
                     ty = min(disp.shape[0] - 8, y2 + 16) if track.status in ("authorized", "unauthorized") else max(18, y1 - 8)
                     cv2.putText(disp, dbg_txt, (max(4, x1), max(16, ty)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 0, 0), 3, cv2.LINE_AA)

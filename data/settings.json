@@ -6,7 +6,9 @@
   "telegram_enabled": false,
   "debug_recognition": false,
   "debug_overlay": false,
+  "debug_identity_log": false,
   "alert_repeat_seconds": 60,
+  "unverified_to_unauth_seconds": 10,
   "register_zone": {
     "x1": 0.1424,
     "y1": 0.0982,
