@@ -3,7 +3,7 @@
   "face_match_threshold": 0.5,
   "face_match_margin": 0.05,
   "zone_polygon": "",
-  "telegram_enabled": true,
+  "telegram_enabled": false,
   "debug_recognition": false,
   "debug_overlay": false,
   "debug_identity_log": false,

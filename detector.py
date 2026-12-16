@@ -1500,7 +1500,6 @@ class PersonTrack:
     face_rot_angle: int = 0
     best_face_crop: np.ndarray | None = None
     best_face_crop_score: float = 0.0
-    manual_confirm_time: float = 0.0
 
 
 class PersonTracker:
@@ -1722,50 +1721,6 @@ class PersonTracker:
                 best = (cdist, lt, iou_val, cdist, hsim)
         return None if best is None else (best[1], best[2], best[3], best[4])
 
-    def manual_confirm(
-        self,
-        track_id: int,
-        person_id: str,
-        person_name: str,
-        now: float | None = None,
-    ) -> PersonTrack | None:
-        """Manually lock a registered person onto a live track for this session (no stored face edits)."""
-        if now is None:
-            now = time.monotonic()
-        target = self._tracks.get(track_id)
-        if target is None and track_id in self._lost_tracks:
-            target = self._lost_tracks.pop(track_id)
-            self._tracks[track_id] = target
-        if target is None:
-            return None
-
-        # Keep 1-to-1 uniqueness across active tracks
-        for tid, tr in list(self._tracks.items()):
-            if tid != track_id and tr.person_id == person_id and tr.status == "authorized":
-                self._drop_lock(tr, f"identity {person_name} manually assigned to track {track_id}", now)
-
-        target.locked = True
-        target.appearance_auth = False
-        target.auth_method = "manual"
-        target.person_id = person_id
-        target.person_name = person_name
-        target.status = "authorized"
-        target.face_status = "manual"
-        target.manual_confirm_time = now
-        target.last_auth_time = now
-        target.unauth_since = None
-        target.unverified_since = None
-        target.consecutive_clear_stranger = 0
-        target.consecutive_stranger_locked = 0
-        target.contradictory_other_votes = 0
-        target.contradictory_other_pid = None
-        target.debug_best_name = f"{person_name} M"
-        target.debug_reject_reason = "manually confirmed by operator"
-        ev = f"manually confirmed by operator: id={track_id} name={person_name}"
-        target.track_event = ev
-        self.last_events.append(ev)
-        return target
-
     def _drop_lock(self, track: PersonTrack, reason: str, now: float) -> None:
         old_name = track.person_name or "unknown"
         track.locked = False
@@ -1845,14 +1800,6 @@ class PersonTracker:
         stale_ids = [tid for tid, t in self._tracks.items() if (now - t.last_seen) > self.max_track_age]
         for tid in stale_ids:
             expired_track = self._tracks.pop(tid)
-            if expired_track.auth_method == "manual":
-                # Manual confirm expires when the track ends (never persists across track re-link)
-                expired_track.locked = False
-                expired_track.auth_method = "face"
-                expired_track.person_id = None
-                expired_track.person_name = None
-                expired_track.manual_confirm_time = 0.0
-                expired_track.status = "verifying"
             self._lost_tracks[tid] = expired_track
             self.last_events.append(
                 f"old track expired: id={tid} name={expired_track.person_name or expired_track.status} age_s={now - expired_track.last_seen:.1f}"
@@ -2142,26 +2089,12 @@ class PersonTracker:
                 if track.best_face_crop is None or crop_q >= track.best_face_crop_score:
                     track.best_face_crop = crop_cand
                     track.best_face_crop_score = crop_q
-            if not track.appearance_auth and track.auth_method != "manual":
+            if not track.appearance_auth:
                 track.debug_best_name = str(det.get("candidate_name") or raw_matched_name or "")
             raw_reason = str(det.get("reject_reason") or "")
             req_thresh = float(det.get("required_threshold", match_threshold))
 
             track_face_info[track.track_id] = (has_usable_face, quality_ok, raw_matched_pid, raw_matched_name)
-
-            # Manual override hold (expires after 12 hours or when track ends)
-            if track.locked and track.auth_method == "manual" and track.person_id is not None:
-                if (now - track.manual_confirm_time) >= 12.0 * 3600.0:
-                    track.manual_confirm_time = 0.0
-                    self._drop_lock(track, "manual confirm expired after 12h", now)
-                else:
-                    track.status = "authorized"
-                    track.auth_method = "manual"
-                    track.face_status = "manual"
-                    track.unauth_since = None
-                    track.debug_reject_reason = "manually confirmed by operator"
-                    active_tracks.append(track)
-                    continue
 
             # Locked identity safety & maintenance
             if track.locked and track.person_id is not None and track.person_name is not None:

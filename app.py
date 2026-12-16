@@ -115,10 +115,6 @@ class RegisterStartRequest(BaseModel):
     use_full_frame: bool | None = None
 
 
-class ManualConfirmRequest(BaseModel):
-    person_id: str = Field(..., min_length=1, max_length=120)
-
-
 class RegisterPreviewConfigRequest(BaseModel):
     zoom: float | None = Field(None, ge=1.0, le=4.0)
     auto_follow: bool | None = None
@@ -455,16 +451,6 @@ def list_events(filter: str = "unauthorized") -> dict[str, Any]:
 def clear_events() -> dict[str, Any]:
     pipeline.clear_events()
     return {"ok": True}
-
-
-@app.post("/api/tracks/{track_id}/manual_confirm")
-def manual_confirm_track(track_id: int, payload: ManualConfirmRequest) -> dict[str, Any]:
-    try:
-        return pipeline.manual_confirm_track(track_id=track_id, person_id=payload.person_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 def _open_browser_later(url: str) -> None:

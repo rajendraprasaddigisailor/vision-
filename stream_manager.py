@@ -1320,21 +1320,6 @@ class CameraPipeline:
                         "aligned_crop": hit.get("aligned_crop"),
                     }
 
-    def manual_confirm_track(self, track_id: int, person_id: str) -> dict[str, Any]:
-        """Operator session override: bind a registered person onto a live track with 'M' badge."""
-        persons = {p["id"]: p for p in self.registry.list_persons()}
-        person = persons.get(person_id)
-        if person is None:
-            raise ValueError("Selected registered person not found.")
-        pname = str(person["name"])
-        with self._state_lock:
-            track = self._tracker.manual_confirm(track_id, person_id, pname, now=time.monotonic())
-            if track is None:
-                raise LookupError(f"Track #{track_id} is no longer active.")
-            self._tracks_version += 1
-        logger.info("manually confirmed by operator: track_id=%d name=%s", track_id, pname)
-        return {"ok": True, "track_id": track_id, "person_id": person_id, "person_name": pname}
-
     def _emit_recognition_debug(self, tracks: list[PersonTrack], now: float) -> None:
         if not (self.debug_recognition or self.debug_overlay or self.debug_identity_log):
             self._last_debug_state.clear()
@@ -1509,9 +1494,6 @@ class CameraPipeline:
             if method == "appearance":
                 label = f"{track.person_name} ~" if track.person_name else "Authorized ~"
                 return label, (165, 210, 45)
-            if method == "manual":
-                label = f"{track.person_name} M" if track.person_name else "Authorized M"
-                return label, (110, 205, 50)
             return str(track.person_name or "Authorized"), (129, 185, 16)
         if track.status == "unauthorized":
             return "UNAUTHORIZED", (68, 68, 239)
@@ -1852,8 +1834,6 @@ class CameraPipeline:
                 if t.status == "authorized":
                     if method == "appearance":
                         disp_name = f"{t.person_name} ~"
-                    elif method == "manual":
-                        disp_name = f"{t.person_name} M"
                     else:
                         disp_name = t.person_name
                 else:

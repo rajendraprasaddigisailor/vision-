@@ -32,7 +32,6 @@ const state = {
   lastBeepAt: 0,
   audioCtx: null,
   lastStatus: null,
-  manualTrackId: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -1150,17 +1149,11 @@ function updateLiveUi(statusData) {
   el("kpiCamFps").textContent = `${streamFps} FPS`;
   el("kpiCamRes").textContent = statusData.resolution && statusData.resolution !== "—" ? statusData.resolution : "Waiting for stream";
 
-  // Security banner + glowing video border + manual confirm button visibility
+  // Security banner + glowing video border
   const banner = el("securityBanner");
   const videoCard = el("videoCard");
   const unauthTracks = tracks.filter((t) => t.status === "unauthorized");
   const verifyingCount = statusData.verifying_count ?? tracks.filter((t) => t.status === "verifying").length;
-  if (el("manualConfirmBtn")) {
-    el("manualConfirmBtn").classList.toggle("hidden", unauthTracks.length === 0 || state.people.length === 0);
-  }
-  if (el("liveStream")) {
-    el("liveStream").classList.toggle("can-confirm", unauthTracks.length > 0 && state.people.length > 0);
-  }
 
   if (unauthCount > 0) {
     banner.className = "security-banner alert";
@@ -1184,72 +1177,6 @@ function updateLiveUi(statusData) {
     }
     videoCard.classList.remove("alert-glow");
   }
-}
-
-function getLiveStreamNormalizedCoords(clientX, clientY) {
-  const img = el("liveStream");
-  if (!img || !img.naturalWidth || !img.naturalHeight) return null;
-  const rect = img.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return null;
-  const iw = img.naturalWidth;
-  const ih = img.naturalHeight;
-  const rx = clientX - rect.left;
-  const ry = clientY - rect.top;
-  if (state.videoFitMode === "contain") {
-    const scale = Math.min(rect.width / iw, rect.height / ih);
-    const dw = iw * scale;
-    const dh = ih * scale;
-    const ox = (rect.width - dw) * 0.5;
-    const oy = (rect.height - dh) * 0.5;
-    const nx = (rx - ox) / Math.max(1, dw);
-    const ny = (ry - oy) / Math.max(1, dh);
-    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return null;
-    return [nx, ny];
-  }
-  const scale = Math.max(rect.width / iw, rect.height / ih);
-  const dw = iw * scale;
-  const dh = ih * scale;
-  const ox = (rect.width - dw) * 0.5;
-  const oy = (rect.height - dh) * 0.5;
-  const nx = Math.max(0, Math.min(1, (rx - ox) / Math.max(1, dw)));
-  const ny = Math.max(0, Math.min(1, (ry - oy) / Math.max(1, dh)));
-  return [nx, ny];
-}
-
-function openManualConfirmModal(preselectedTrackId = null) {
-  const unauth = (state.lastStatus?.tracks || []).filter((t) => t.status === "unauthorized");
-  if (unauth.length === 0) {
-    showToast("No unauthorized person in view to confirm.", "info");
-    return;
-  }
-  if (!state.people || state.people.length === 0) {
-    showToast("Register a person first before using manual confirm.", "info");
-    return;
-  }
-  const tSel = el("manualTrackSelect");
-  const pSel = el("manualPersonSelect");
-  tSel.innerHTML = "";
-  unauth.forEach((t) => {
-    const opt = document.createElement("option");
-    opt.value = String(t.track_id);
-    opt.textContent = `Track #${t.track_id} (Unauthorized)`;
-    tSel.appendChild(opt);
-  });
-  if (preselectedTrackId != null && unauth.some((t) => t.track_id === preselectedTrackId)) {
-    tSel.value = String(preselectedTrackId);
-  }
-  pSel.innerHTML = "";
-  state.people.forEach((p) => {
-    const opt = document.createElement("option");
-    opt.value = p.id;
-    opt.textContent = p.name;
-    pSel.appendChild(opt);
-  });
-  el("manualConfirmModal").classList.remove("hidden");
-}
-
-function closeManualConfirmModal() {
-  el("manualConfirmModal").classList.add("hidden");
 }
 
 async function pollStatusAndEvents() {
@@ -1818,57 +1745,6 @@ function initListeners() {
       el("sendTestTelegramBtn").disabled = false;
     }
   });
-
-  // Live View: Manual Confirm (click red box or Confirm Person button)
-  if (el("manualConfirmBtn")) {
-    el("manualConfirmBtn").addEventListener("click", () => openManualConfirmModal());
-  }
-  if (el("liveStream")) {
-    el("liveStream").addEventListener("click", (e) => {
-      const coords = getLiveStreamNormalizedCoords(e.clientX, e.clientY);
-      if (!coords) return;
-      const [nx, ny] = coords;
-      const hit = (state.lastStatus?.tracks || []).find(
-        (t) =>
-          t.status === "unauthorized" &&
-          Array.isArray(t.bbox_norm) &&
-          nx >= t.bbox_norm[0] &&
-          nx <= t.bbox_norm[2] &&
-          ny >= t.bbox_norm[1] &&
-          ny <= t.bbox_norm[3]
-      );
-      if (hit) {
-        openManualConfirmModal(hit.track_id);
-      }
-    });
-  }
-  if (el("closeManualConfirmBtn")) {
-    el("closeManualConfirmBtn").addEventListener("click", closeManualConfirmModal);
-    el("cancelManualConfirmBtn").addEventListener("click", closeManualConfirmModal);
-    el("manualConfirmModal").addEventListener("click", (e) => {
-      if (e.target === el("manualConfirmModal")) closeManualConfirmModal();
-    });
-    el("submitManualConfirmBtn").addEventListener("click", async () => {
-      const trackId = parseInt(el("manualTrackSelect").value, 10);
-      const personId = el("manualPersonSelect").value;
-      if (!trackId || !personId) return;
-      el("submitManualConfirmBtn").disabled = true;
-      try {
-        const res = await apiJson(`/api/tracks/${trackId}/manual_confirm`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ person_id: personId }),
-        });
-        closeManualConfirmModal();
-        showToast(`Manually confirmed Track #${trackId} as ${res.person_name} (M).`, "success");
-        pollStatusAndEvents();
-      } catch (err) {
-        showToast(err.message, "error");
-      } finally {
-        el("submitManualConfirmBtn").disabled = false;
-      }
-    });
-  }
 
   // Auto-retry MJPEG stream on drop
   el("liveStream").addEventListener("error", () => {
